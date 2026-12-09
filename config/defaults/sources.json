@@ -334,7 +334,7 @@
       "type": "rss",
       "name": "r/MachineLearning",
       "url": "https://www.reddit.com/r/MachineLearning/.rss",
-      "enabled": true,
+      "enabled": false,
       "priority": false,
       "topics": [
         "llm",
@@ -806,7 +806,7 @@
       "type": "rss",
       "name": "VentureBeat AI",
       "url": "https://venturebeat.com/category/ai/feed/",
-      "enabled": true,
+      "enabled": false,
       "priority": false,
       "topics": [
         "llm",
