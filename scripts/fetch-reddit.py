@@ -295,7 +295,9 @@ Examples:
             if age < RESUME_MAX_AGE_SECONDS:
                 with open(args.output) as f:
                     existing = json.load(f)
-                if existing.get('subreddits'):
+                subs = existing.get('subreddits') or []
+                status = existing.get('status') or ('ok' if any(s.get('status') == 'ok' for s in subs) else 'error')
+                if subs and status in ('ok', 'empty', 'partial'):
                     logger.info(f"⏭️  Skipping fetch: {args.output} is {age:.0f}s old (< {RESUME_MAX_AGE_SECONDS}s). Use --force to override.")
                     print(f"Output (cached): {args.output}")
                     return 0
@@ -313,9 +315,13 @@ Examples:
         
         if not sources:
             logger.warning("No Reddit sources found or all disabled")
+            now_iso = datetime.now(timezone.utc).isoformat()
             output = {
                 "source": "reddit",
-                "fetched_at": datetime.now(timezone.utc).isoformat(),
+                "source_type": "reddit",
+                "status": "skipped",
+                "generated": now_iso,
+                "fetched_at": now_iso,
                 "subreddits": [],
                 "skipped_reason": "No Reddit sources configured"
             }

@@ -309,8 +309,21 @@ def filter_content(text: str, must_include: List[str], exclude: List[str]) -> bo
     return True
 
 
+def _before_cutoff(result: Dict[str, Any], cutoff: Optional[datetime]) -> bool:
+    """True when a provider-dated result is older than the exact requested window.
+
+    Brave's ranges have day granularity; undated results are kept."""
+    if cutoff is None or not result.get('date'):
+        return False
+    try:
+        return datetime.fromisoformat(result['date']) < cutoff
+    except ValueError:
+        return False
+
+
 def search_topic_brave(topic: Dict[str, Any], api_key: str, freshness: Optional[str] = None,
-                       max_workers: int = 1, delay: float = 0.5) -> Dict[str, Any]:
+                       max_workers: int = 1, delay: float = 0.5,
+                       cutoff: Optional[datetime] = None) -> Dict[str, Any]:
     """Search all queries for a topic using Brave API.
     
     Args:
@@ -338,7 +351,7 @@ def search_topic_brave(topic: Dict[str, Any], api_key: str, freshness: Optional[
                 if search_result['status'] == 'ok':
                     for result in search_result['results']:
                         combined_text = f"{result['title']} {result['snippet']}"
-                        if filter_content(combined_text, must_include, exclude):
+                        if filter_content(combined_text, must_include, exclude) and not _before_cutoff(result, cutoff):
                             result['topics'] = [topic_id]
                             all_results.append(result)
     else:
@@ -352,7 +365,7 @@ def search_topic_brave(topic: Dict[str, Any], api_key: str, freshness: Optional[
             if search_result['status'] == 'ok':
                 for result in search_result['results']:
                     combined_text = f"{result['title']} {result['snippet']}"
-                    if filter_content(combined_text, must_include, exclude):
+                    if filter_content(combined_text, must_include, exclude) and not _before_cutoff(result, cutoff):
                         result['topics'] = [topic_id]
                         all_results.append(result)
             time.sleep(delay)
@@ -536,8 +549,9 @@ def brave_freshness_param(value: str, now: Optional[datetime] = None) -> str:
     if hours is None:
         logging.warning(f"Unrecognized freshness format '{value}', defaulting to 48h")
         hours = 48
-    for native, native_hours in _NATIVE_FRESHNESS_HOURS.items():
-        if hours == native_hours:
+    # Brave's pm is 31 days, so only pd/pw/py are exact equivalents.
+    for native in ("pd", "pw", "py"):
+        if hours == _NATIVE_FRESHNESS_HOURS[native]:
             return native
     now = now or datetime.now(timezone.utc)
     start = (now - timedelta(hours=hours)).date().isoformat()
@@ -551,18 +565,6 @@ def tavily_days_param(value: str) -> int:
         logging.warning(f"Unrecognized freshness format '{value}', defaulting to 48h")
         hours = 48
     return max(1, -(-hours // 24))
-
-
-def convert_freshness(hours: int) -> str:
-    """Convert hours to Brave API freshness format."""
-    if hours <= 24:
-        return "pd"  # past day
-    elif hours <= 168:  # 7 days
-        return "pw"  # past week
-    elif hours <= 720:  # 30 days
-        return "pm"  # past month
-    else:
-        return "py"  # past year
 
 
 def collection_status(results):
@@ -720,6 +722,8 @@ Examples:
             delay = 1.0 / max_qps if max_workers == 1 else 0
             
             brave_freshness = brave_freshness_param(args.freshness)
+            window_hours = parse_freshness_hours(args.freshness) or 48
+            brave_cutoff = datetime.now(timezone.utc) - timedelta(hours=window_hours)
             
             results = []
             for topic in topics:
@@ -729,7 +733,7 @@ Examples:
                     
                 logger.debug(f"Searching topic: {topic['id']}")
                 result = search_topic_brave(topic, api_key, brave_freshness,
-                                           max_workers=max_workers, delay=delay)
+                                           max_workers=max_workers, delay=delay, cutoff=brave_cutoff)
                 results.append(result)
             
             total_articles = sum(r.get("count", 0) for r in results)

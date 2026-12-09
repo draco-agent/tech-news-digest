@@ -65,14 +65,34 @@ def load_source_data(file_path: Optional[Path]) -> Dict[str, Any]:
         return {"sources": [], "total_articles": 0}
 
 
+_SUFFIX_SEPARATOR = re.compile(r'\s+[|–—-]\s+|\s*\|\s*')
+
+
+def _strip_publisher_suffix(title: str) -> str:
+    """Drop ONE trailing " | Site" / " - Site" clause if it looks like a publisher.
+
+    Only the last clause is considered, and only when it is short (≤4 words) and
+    carries no digits, so "Project - Version 2.1" and "Statement - Open sourcing
+    weights | The Verge" keep their distinguishing text. Plain string splitting
+    keeps this linear-time (no regex backtracking on long titles).
+    """
+    separators = list(_SUFFIX_SEPARATOR.finditer(title))
+    if not separators:
+        return title
+    last = separators[-1]
+    head, suffix = title[:last.start()], title[last.end():]
+    if head.strip() and suffix.strip() and len(suffix.split()) <= 4 and not any(c.isdigit() for c in suffix):
+        return head
+    return title
+
+
 def normalize_title(title: str) -> str:
     """Normalize title for comparison."""
     # Remove common prefixes/suffixes
     title = re.sub(r'^(RT\s+@\w+:\s*)', '', title, flags=re.IGNORECASE)
-    title = re.sub(r'\s*\|\s*[^|]*$', '', title)  # Remove " | Site Name" endings
-    # Remove " - Site Name" endings, but never a suffix carrying a version/number
-    # ("Project - Version 2.1"), which is event identity rather than a publisher.
-    title = re.sub(r'\s+[–-]\s+(?=[^–-]*$)(?![^–-]*\d)(?:\S+\s*){1,4}$', '', title)
+    title = _strip_publisher_suffix(title)
+    # Keep separators inside version numbers so 1.11 and 11.1 stay distinct.
+    title = re.sub(r'(?<=\d)\.(?=\d)', '_', title)
     
     # Normalize whitespace and punctuation
     title = re.sub(r'[^\w\s]', '', title.lower())
@@ -260,8 +280,9 @@ def _absorb_duplicate(primary: Dict[str, Any], duplicate: Dict[str, Any]) -> Non
 
     # Keep topic tags from absorbed copies so cross-topic coverage does not
     # depend on which duplicate happened to score highest.
-    topics = primary.setdefault("topics", [])
-    for topic in duplicate.get("topics", []) or []:
+    topics = list(primary.get("topics") or [])
+    primary["topics"] = topics
+    for topic in duplicate.get("topics") or []:
         if topic not in topics:
             topics.append(topic)
 

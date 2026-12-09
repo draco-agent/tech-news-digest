@@ -48,6 +48,11 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(len(self.merge.deduplicate_articles(articles)), 2)
         # Plain publisher suffixes are still removed.
         self.assertEqual(self.merge.normalize_title('OpenAI ships a thing - The Verge'), 'openai ships a thing')
+        # Long unmatched suffixes must not trigger catastrophic regex backtracking.
+        import time
+        start = time.perf_counter()
+        self.merge.normalize_title('Title - ' + 'a' * 300 + ' b c d e f')
+        self.assertLess(time.perf_counter() - start, 0.1)
 
     def test_domain_strips_only_leading_www(self):
         self.assertEqual(self.merge.get_domain('https://www.wsj.com/x'), 'wsj.com')
@@ -170,6 +175,20 @@ class EmailTests(unittest.TestCase):
                     self.assertNotEqual(self.mail.main(), 0)
             run.assert_not_called()
 
+    def test_synchronous_rejection_falls_back_to_sendmail(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd[0])
+            return subprocess.CompletedProcess(cmd, 78 if cmd[0] == 'msmtp' else 0, b'', b'no config')
+        with tempfile.TemporaryDirectory() as root:
+            html = Path(root) / 'b.html'
+            html.write_text('<p>x</p>')
+            argv = ['send-email', '--to', 'a@example.com', '--subject', 'S', '--html', str(html)]
+            with patch.object(sys, 'argv', argv), patch.object(self.mail.subprocess, 'run', side_effect=run):
+                self.assertEqual(self.mail.main(), 0)
+        self.assertEqual(calls, ['msmtp', 'sendmail'])
+
     def test_recipients_follow_end_of_options_marker(self):
         with patch.object(self.mail.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'', b'')) as run:
             self.assertEqual(self.mail.send_via_msmtp('m', ['a@example.com']), self.mail.SENT)
@@ -188,6 +207,7 @@ class RssTests(unittest.TestCase):
     def test_html_error_page_is_not_a_healthy_empty_feed(self):
         self.assertEqual(self.fetch(b'<html><body>Login</body></html>')['status'], 'error')
         self.assertEqual(self.fetch(b'<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>')['status'], 'ok')
+        self.assertEqual(self.fetch(b'<atom:feed xmlns:atom="http://www.w3.org/2005/Atom"></atom:feed>')['status'], 'ok')
 
     def test_validators_are_cached_only_with_parsed_body(self):
         result = self.fetch(b'<html>oops</html>', {'ETag': '"v1"'})
@@ -236,6 +256,89 @@ class TwitterAndRedditTests(unittest.TestCase):
             data = json.loads(out.read_text())
         self.assertEqual(data['status'], 'error')
         self.assertIn('generated', data)
+
+
+class SecondReviewTests(unittest.TestCase):
+    """Follow-ups from the Codex/Gemini review of the first fix commit."""
+
+    def test_title_suffix_and_version_identity(self):
+        merge = load('merge-sources')
+        n = merge.normalize_title
+        self.assertNotEqual(n('Company statement - Open sourcing weights | The Verge'),
+                            n('Company statement - Closing the API | The Verge'))
+        self.assertNotEqual(n('Project Version 1.11'), n('Project Version 11.1'))
+        self.assertNotEqual(n('Release notes | v2.1'), n('Release notes | v2.2'))
+        self.assertEqual(n('Big news | TechCrunch'), 'big news')
+        merged = merge.deduplicate_articles([dict(title='Same story here today', link='https://a.com', topics=None, quality_score=5),
+                                             dict(title='Same story here today', link='https://b.com', topics=['llm'], quality_score=1)])
+        self.assertEqual(merged[0]['topics'], ['llm'])
+
+    def test_signal_kill_is_unknown(self):
+        mail = load('send-email')
+        with patch.object(mail.subprocess, 'run', return_value=subprocess.CompletedProcess([], -9, b'', b'')):
+            self.assertEqual(mail.send_via_msmtp('m', ['a@example.com']), mail.UNKNOWN)
+
+    def test_short_body_and_bad_gzip_are_rejected(self):
+        import http.client
+        import safe_http
+        with self.assertRaises(http.client.IncompleteRead):
+            safe_http.read_limited(Response(b'abc', {'Content-Length': '10'}), 100)
+        self.assertEqual(safe_http.read_limited(Response(b'abc', {'Content-Length': '3'}), 100), b'abc')
+        two = gzip.compress(b'a' * 600) + gzip.compress(b'b' * 600)
+        with self.assertRaises(safe_http.ResponseTooLarge):
+            safe_http.gunzip_limited(two, 1000)
+        with self.assertRaises((EOFError, OSError)):
+            safe_http.gunzip_limited(gzip.compress(b'hello world')[:-4], 1000)
+
+    def test_rss_root_check_and_cap_after_domain_filter(self):
+        rss = load('fetch-rss')
+        source = dict(id='s', name='S', url='https://example.test/feed', priority=False, topics=['llm'],
+                      expected_domains=['example.test'])
+
+        def fetch(body):
+            rss._rss_cache = {}
+            with patch.object(rss, 'urlopen', return_value=Response(body)), patch.object(rss.time, 'sleep'):
+                return rss.fetch_feed_with_retry(source, NOW - timedelta(hours=48))
+        self.assertEqual(fetch(b'<html><!-- <rss> --><body>login</body></html>')['status'], 'error')
+        date = NOW.strftime('%a, %d %b %Y %H:%M:%S +0000')
+        items = ''.join(f'<item><title>off{i}</title><link>https://other.test/{i}</link><pubDate>{date}</pubDate></item>' for i in range(20))
+        items += f'<item><title>ok</title><link>https://example.test/ok</link><pubDate>{date}</pubDate></item>'
+        result = fetch(('<rss version="2.0"><channel>' + items + '</channel></rss>').encode())
+        self.assertEqual([a['link'] for a in result['articles']], ['https://example.test/ok'])
+
+    def test_brave_month_window_is_exact(self):
+        web = load('fetch-web')
+        now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+        self.assertEqual(web.brave_freshness_param('720h', now), '2026-11-10to2026-12-10')
+        self.assertEqual(web.brave_freshness_param('pm'), 'pm')
+        self.assertTrue(web._before_cutoff(dict(date=(now - timedelta(hours=50)).isoformat()), now - timedelta(hours=48)))
+        self.assertFalse(web._before_cutoff(dict(date=''), now))
+
+    def test_getxapi_page_crossing_cutoff_is_complete(self):
+        tw = load('fetch-twitter')
+        fmt = '%a %b %d %H:%M:%S %z %Y'
+        tweets = [dict(id='1', text='News', createdAt=NOW.strftime(fmt)),
+                  dict(id='2', text='Old', createdAt=(NOW - timedelta(hours=72)).strftime(fmt))]
+        backend = tw.GetXApiBackend('k' * 16)
+        source = dict(id='x', name='X', handle='x', priority=False, topics=['llm'])
+        with patch.object(tw, 'urlopen', return_value=Response(json.dumps(dict(tweets=tweets, has_more=True, next_cursor='n')).encode())):
+            result = backend._fetch_user_tweets(source, NOW - timedelta(hours=48))
+        self.assertEqual(result['status'], 'ok')
+        self.assertFalse(result['truncated'])
+
+    def test_failed_reddit_output_is_not_resumed(self):
+        reddit = load('fetch-reddit')
+        sources = [dict(id='r', subreddit='x', name='r/x', type='reddit', topics=['llm'])]
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root) / 'r.json'
+            out.write_text(json.dumps(dict(status='error', subreddits=[dict(status='error')])))
+            ok = dict(source_id='r', status='ok', count=1, articles=[])
+            with patch.object(sys, 'argv', ['fetch-reddit', '--output', str(out)]), \
+                    patch.object(reddit, 'load_reddit_sources', return_value=sources), \
+                    patch.object(reddit, 'get_oauth_token', return_value=(None, 'none')), \
+                    patch.object(reddit, 'fetch_subreddit', return_value=ok) as fetch:
+                self.assertEqual(reddit.main(), 0)
+            fetch.assert_called_once()
 
 
 if __name__ == '__main__':

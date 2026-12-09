@@ -8,7 +8,8 @@ import http.client
 import ipaddress
 import re
 import socket
-import zlib
+import gzip
+import io
 import ssl
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urljoin
@@ -122,13 +123,20 @@ def read_limited(response, max_bytes=DEFAULT_MAX_BYTES):
     data = response.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ResponseTooLarge(f'response exceeds {max_bytes} bytes')
+    headers = getattr(response, 'headers', None)
+    declared = headers.get('Content-Length') if headers is not None else None
+    if declared and declared.strip().isdigit() and len(data) < int(declared):
+        # A bounded read returns a short body on early close instead of raising.
+        raise http.client.IncompleteRead(data, int(declared) - len(data))
     return data
 
 
 def gunzip_limited(data, max_bytes=DEFAULT_MAX_BYTES * 2):
     """Decompress gzip data without letting a small bomb expand past ``max_bytes``."""
-    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    out = decompressor.decompress(data, max_bytes + 1)
-    if len(out) > max_bytes or decompressor.unconsumed_tail:
+    # GzipFile reads every member and verifies each trailer (truncation raises
+    # EOFError/BadGzipFile); the cumulative read bound stops decompression bombs.
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+        out = stream.read(max_bytes + 1)
+    if len(out) > max_bytes:
         raise ResponseTooLarge(f'decompressed body exceeds {max_bytes} bytes')
     return out

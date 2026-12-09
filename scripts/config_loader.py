@@ -85,9 +85,10 @@ def load_merged_sources(defaults_dir: Path, config_dir: Optional[Path] = None) -
         1. Load defaults/sources.json as base
         2. If config_dir provided and has sources.json, load user overlay
         3. For each user source:
-           - If id matches default source: user version completely replaces default
+           - "enabled": false on a matching id disables that default (takes precedence)
+           - A matching id WITH "type" is a full definition and replaces the default
+           - A matching id WITHOUT "type" patches the default (e.g. {"id", "enabled": true})
            - If id is new: append to list
-           - If user source has "enabled": false: disable matching default source
     """
     defaults_path = defaults_dir / "sources.json"
     

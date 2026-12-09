@@ -42,7 +42,9 @@ TIMEOUT = 30
 MAX_WORKERS = 10
 MAX_ARTICLES_PER_FEED = 20
 MAX_FEED_BYTES = 10 * 1024 * 1024
-FEED_MARKER = re.compile(r"<(?:rss|feed|rdf:RDF)[\s>]", re.IGNORECASE)
+# Root element after the XML prolog (declaration, comments, PIs, doctype).
+FEED_ROOT = re.compile(r"\A(?:\ufeff)?(?:\s|<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>]*>)*<(?:[\w.-]+:)?(?:rss|feed|RDF)[\s>/]",
+                       re.IGNORECASE | re.DOTALL)
 RETRY_COUNT = 2
 RETRY_DELAY = 2.0  # seconds
 RSS_CACHE_TTL_HOURS = 24
@@ -166,7 +168,7 @@ def resolve_link(link: str, base_url: str) -> str:
     return resolved
 
 
-def parse_feed_feedparser(content: str, cutoff: datetime, feed_url: str) -> List[Dict[str, Any]]:
+def parse_feed_feedparser(content: str, cutoff: datetime, feed_url: str, limit: Optional[int] = MAX_ARTICLES_PER_FEED) -> List[Dict[str, Any]]:
     """Parse feed using feedparser library."""
     articles = []
     
@@ -174,7 +176,7 @@ def parse_feed_feedparser(content: str, cutoff: datetime, feed_url: str) -> List
         feed = feedparser.parse(content)
         
         for entry in feed.entries:
-            if len(articles) >= MAX_ARTICLES_PER_FEED:
+            if limit is not None and len(articles) >= limit:
                 break
             title = entry.get('title', '').strip()
             link = entry.get('link', '').strip()
@@ -212,7 +214,7 @@ def parse_feed_feedparser(content: str, cutoff: datetime, feed_url: str) -> List
     return articles
 
 
-def parse_feed_regex(content: str, cutoff: datetime, feed_url: str) -> List[Dict[str, Any]]:
+def parse_feed_regex(content: str, cutoff: datetime, feed_url: str, limit: Optional[int] = MAX_ARTICLES_PER_FEED) -> List[Dict[str, Any]]:
     """Parse feed using regex patterns (fallback method)."""
     articles = []
 
@@ -252,18 +254,18 @@ def parse_feed_regex(content: str, cutoff: datetime, feed_url: str) -> List[Dict
                     "date": pub.isoformat(),
                 })
 
-    return articles[:MAX_ARTICLES_PER_FEED]
+    return articles if limit is None else articles[:limit]
 
 
-def parse_feed(content: str, cutoff: datetime, feed_url: str) -> List[Dict[str, Any]]:
+def parse_feed(content: str, cutoff: datetime, feed_url: str, limit: Optional[int] = MAX_ARTICLES_PER_FEED) -> List[Dict[str, Any]]:
     """Parse feed using best available method."""
     if HAS_FEEDPARSER:
-        articles = parse_feed_feedparser(content, cutoff, feed_url)
+        articles = parse_feed_feedparser(content, cutoff, feed_url, limit)
         if articles:
             return articles
         logging.debug("feedparser returned no articles, trying regex fallback")
-        
-    return parse_feed_regex(content, cutoff, feed_url)
+
+    return parse_feed_regex(content, cutoff, feed_url, limit)
 
 
 def _load_rss_cache() -> Dict[str, Any]:
@@ -366,8 +368,9 @@ def fetch_feed_with_retry(source: Dict[str, Any], cutoff: datetime, no_cache: bo
                 else:
                     raise
 
-            articles = parse_feed(content, cutoff, final_url)
-            if not articles and not not_modified and not FEED_MARKER.search(content):
+            # Cap only after domain validation so off-domain entries can't crowd out valid ones.
+            articles = parse_feed(content, cutoff, final_url, limit=None)
+            if not articles and not not_modified and not FEED_ROOT.match(content):
                 # An HTTP 200 HTML error/login page is a broken feed, not a quiet one.
                 raise ValueError("response is not an RSS/Atom feed")
 
@@ -379,17 +382,21 @@ def fetch_feed_with_retry(source: Dict[str, Any], cutoff: datetime, no_cache: bo
                     validated_articles.append(article)
                 else:
                     logging.warning(f"⚠️ {name}: rejected article with unexpected domain: {article.get('link', '')}")
-            articles = validated_articles
+            articles = validated_articles[:MAX_ARTICLES_PER_FEED]
             if cache_entry is not None or not no_cache:
                 with _rss_cache_lock:
                     if _rss_cache is None:
                         _rss_cache = {}
-                    existing = _rss_cache.get(url, {})
+                    current = _rss_cache.get(url)
                     if not not_modified:
-                        existing.update({"etag": etag, "last_modified": last_mod})
-                    existing.update({"raw_content": content, "final_url": final_url, "articles": articles, "count": len(articles), "ts": now})
-                    _rss_cache[url] = existing
-                    _rss_cache_dirty = True
+                        # Replace the record as a unit: validators always match the body.
+                        _rss_cache[url] = {"etag": etag, "last_modified": last_mod, "raw_content": content,
+                                           "final_url": final_url, "articles": articles, "count": len(articles), "ts": now}
+                        _rss_cache_dirty = True
+                    elif current is cache_entry and current is not None:
+                        # 304: refresh only if no concurrent 200 replaced the record meanwhile.
+                        _rss_cache[url] = dict(current, articles=articles, count=len(articles), ts=now)
+                        _rss_cache_dirty = True
             
             return {
                 "source_id": source_id,

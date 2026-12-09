@@ -592,6 +592,13 @@ class GetXApiBackend(TwitterBackend):
             })
         return articles
 
+    def _raw_page_has_more(self, raw: dict, cutoff: datetime) -> bool:
+        """More in-window tweets may exist only if the raw page (including
+        tweets filtered out by the cutoff) has not yet reached the cutoff."""
+        dates = [self._parse_date(t.get("createdAt", "")) for t in raw.get("tweets", [])]
+        dates = [d for d in dates if d is not None]
+        return bool(raw.get("has_more", False)) and not (dates and min(dates) < cutoff)
+
     def _fetch_user_tweets(self, source: Dict[str, Any], cutoff: datetime) -> Dict[str, Any]:
         handle = source["handle"].lstrip('@')
         topics = source["topics"]
@@ -616,7 +623,7 @@ class GetXApiBackend(TwitterBackend):
                     raw.get("tweets", []), handle, topics, cutoff
                 )
 
-                has_more = raw.get("has_more", False)
+                has_more = self._raw_page_has_more(raw, cutoff)
                 next_cursor = raw.get("next_cursor")
                 
                 page_error = None
@@ -635,7 +642,7 @@ class GetXApiBackend(TwitterBackend):
                                 articles.extend(self._parse_tweets_page(
                                     raw2.get("tweets", []), handle, topics, cutoff
                                 ))
-                                has_more = raw2.get("has_more", False)
+                                has_more = self._raw_page_has_more(raw2, cutoff)
                                 break  # Success
                             except Exception as e:
                                 self.logger.warning(f"@{handle}: page 2 attempt {page_attempt + 1} failed: {e}")

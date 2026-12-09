@@ -84,7 +84,9 @@ def build_message(subject: str, from_addr: str, to_addrs: list,
     alt.attach(MIMEText(html_content, 'html', 'utf-8'))
     msg.attach(alt)
 
-    if attach_path and attach_path.exists():
+    if attach_path:
+        # An explicitly requested attachment is read unconditionally: a missing
+        # file must fail the send rather than silently drop the PDF.
         pdf_data = attach_path.read_bytes()
         pdf_part = MIMEApplication(pdf_data, _subtype='pdf')
         pdf_part.add_header('Content-Disposition', 'attachment',
@@ -100,9 +102,10 @@ def build_message(subject: str, from_addr: str, to_addrs: list,
     return msg.as_string()
 
 
-# Transport outcomes. Only UNAVAILABLE (binary not installed) is safe to fall
-# back from: after a timeout or crash the first transport may already have
-# accepted the message, and retrying elsewhere would send a duplicate.
+# Transport outcomes. UNAVAILABLE (not installed) and REJECTED (synchronous
+# non-zero exit: nothing accepted) are safe to fall back from. UNKNOWN (timeout
+# or crash) is not: the message may already be accepted, and retrying elsewhere
+# would send a duplicate.
 SENT, UNAVAILABLE, REJECTED, UNKNOWN = "sent", "unavailable", "rejected", "unknown"
 
 
@@ -120,6 +123,9 @@ def _run_transport(cmd: list, message: str) -> str:
         return UNKNOWN
     if result.returncode == 0:
         return SENT
+    if result.returncode < 0:
+        logging.error(f"{cmd[0]} killed by signal {-result.returncode}; delivery state unknown")
+        return UNKNOWN
     logging.error(f"{cmd[0]} failed (exit {result.returncode}): {result.stderr.decode(errors='replace')}")
     return REJECTED
 
@@ -198,9 +204,14 @@ Examples:
             return 1
         logging.info(f"Attachment: {args.attach}")
 
-    message = build_message(args.subject, from_addr, to_addrs, args.html, args.attach)
+    try:
+        message = build_message(args.subject, from_addr, to_addrs, args.html, args.attach)
+    except OSError as e:
+        logging.error(f"Could not build message: {e}")
+        return 1
 
-    # Try msmtp first; fall back to sendmail only if msmtp is not installed.
+    # Try msmtp first, then sendmail; never fall back after an ambiguous outcome.
+    rejected = False
     for name, send in (("msmtp", send_via_msmtp), ("sendmail", send_via_sendmail)):
         outcome = send(message, to_addrs)
         if outcome == SENT:
@@ -209,11 +220,9 @@ Examples:
         if outcome == UNKNOWN:
             logging.error(f"❌ {name} outcome unknown; not retrying to avoid a duplicate send")
             return 3
-        if outcome == REJECTED:
-            logging.error(f"❌ {name} rejected the message")
-            return 1
+        rejected = rejected or outcome == REJECTED
 
-    logging.error("❌ No mail transport available (msmtp/sendmail not installed)")
+    logging.error("❌ All send methods failed" if rejected else "❌ No mail transport available (msmtp/sendmail not installed)")
     return 1
 
 

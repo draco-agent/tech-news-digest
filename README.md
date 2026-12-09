@@ -105,14 +105,15 @@ cp config/defaults/topics.json workspace/config/tech-news-digest-topics.json
 ```
 
 Your overlay file **merges** with defaults:
-- **Override** a source by matching its `id` — your version replaces the default
+- **Patch** a built-in source by matching its `id` without `type` (e.g. `{"id": "...", "enabled": true}`) — only the given fields change
+- **Replace** a built-in source by matching its `id` with a full definition including `type`
 - **Add** new sources with a unique `id` — appended to the list
 - **Disable** a built-in source — set `"enabled": false` on the matching `id`
 
 ```json
 {
   "sources": [
-    {"id": "my-blog", "type": "rss", "enabled": true, "url": "https://myblog.com/feed", "topics": ["llm"]},
+    {"id": "my-blog", "type": "rss", "name": "My Blog", "enabled": true, "priority": false, "url": "https://myblog.com/feed", "topics": ["llm"]},
     {"id": "openai-blog", "enabled": false}
   ]
 }

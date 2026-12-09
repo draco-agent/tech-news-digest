@@ -506,12 +506,16 @@ def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_t
                     })
             if cache_entry is not None or not no_cache:
                 with _github_cache_lock:
-                    existing = cache.get(api_url, {})
+                    current = cache.get(api_url)
                     if not not_modified:
-                        existing.update({"etag": etag, "last_modified": last_mod})
-                    existing.update({"raw_releases": releases_data, "articles": articles, "count": len(articles), "ts": now})
-                    cache[api_url] = existing
-                    _github_cache_dirty = True
+                        # Replace the record as a unit: validators always match the body.
+                        cache[api_url] = {"etag": etag, "last_modified": last_mod, "raw_releases": releases_data,
+                                          "articles": articles, "count": len(articles), "ts": now}
+                        _github_cache_dirty = True
+                    elif current is cache_entry and current is not None:
+                        # 304: refresh only if no concurrent 200 replaced the record meanwhile.
+                        cache[api_url] = dict(current, articles=articles, count=len(articles), ts=now)
+                        _github_cache_dirty = True
             
             return {
                 "source_id": source_id,
