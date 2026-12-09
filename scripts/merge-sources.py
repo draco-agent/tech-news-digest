@@ -71,7 +71,7 @@ def normalize_title(title: str) -> str:
     """Normalize title for comparison."""
     # Remove common prefixes/suffixes
     title = re.sub(r'^(RT\s+@\w+:\s*)', '', title, flags=re.IGNORECASE)
-    title = re.sub(r'\s*[|\-–]\s*[^|]*$', '', title)  # Remove " | Site Name" endings
+    title = re.sub(r'(?:\s*\|\s*|\s+[–-]\s+)[^|]*$', '', title)  # Remove " | Site Name" endings
     
     # Normalize whitespace and punctuation
     title = re.sub(r'\s+', ' ', title).strip()
@@ -88,6 +88,11 @@ def calculate_title_similarity(title1: str, title2: str) -> float:
     if not norm1 or not norm2:
         return 0.0
         
+    # Model/release identifiers carry event identity, even in near-identical headlines.
+    identifiers = lambda value: {word for word in value.split() if any(c.isdigit() for c in word)}
+    ids1, ids2 = identifiers(norm1), identifiers(norm2)
+    if ids1 and ids2 and ids1 != ids2:
+        return 0.0
     return SequenceMatcher(None, norm1, norm2).ratio()
 
 
@@ -239,12 +244,13 @@ def _absorb_duplicate(primary: Dict[str, Any], duplicate: Dict[str, Any]) -> Non
     instead of being silently discarded.
     """
     types: Set[str] = primary.setdefault("_source_types", {primary.get("source_type", "")})
+    types.update(duplicate.get("_source_types", ()))
     types.add(duplicate.get("source_type", ""))
 
     names: List[str] = primary.setdefault("_source_names", [primary.get("source_name", "")])
-    dup_name = duplicate.get("source_name", "")
-    if dup_name and dup_name not in names:
-        names.append(dup_name)
+    for dup_name in [duplicate.get("source_name", ""), *duplicate.get("_source_names", [])]:
+        if dup_name and dup_name not in names:
+            names.append(dup_name)
 
 
 def apply_multi_source_bonus(articles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -391,9 +397,9 @@ def load_previous_digests(archive_dir: Path, days: int = 14) -> Set[str]:
             with open(file_path, 'r', encoding='utf-8') as f:
                 content = f.read()
                 
-            # Simple title extraction (assumes format like "- [Title](link)")
-            for match in re.finditer(r'-\s*\[([^\]]+)\]', content):
-                title = normalize_title(match.group(1))
+            # Canonical bold-title bullets and legacy linked-title archives.
+            for match in re.finditer(r'^\s*[-•]\s+(?:\*\*(.+?)\*\*|\[([^\]\n]+)\])', content, re.MULTILINE):
+                title = normalize_title(match.group(1) or match.group(2))
                 if title:
                     seen_titles.add(title)
                     

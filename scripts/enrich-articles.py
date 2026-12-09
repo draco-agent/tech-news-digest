@@ -12,19 +12,18 @@ Usage:
 """
 
 import json
-import ipaddress
 import re
 import sys
 import argparse
 import logging
 import time
-import socket
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from safe_http import BlockedURL, resolve_target, open_url
 from urllib.parse import urlparse
-from urllib.request import urlopen, Request
 from urllib.error import HTTPError, URLError
 
 TIMEOUT = 10
@@ -57,53 +56,13 @@ def get_domain(url):
         return ""
 
 
-def _is_blocked_ip(ip_text):
-    ip = ipaddress.ip_address(ip_text)
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
-
-
 def is_safe_fetch_url(url):
-    """Return (ok, reason) for URLs allowed for server-side enrichment fetches."""
+    """Return (ok, reason) using the same policy as the pinned transport."""
     try:
-        parsed = urlparse(url)
-    except Exception:
-        return False, "invalid URL"
-
-    if parsed.scheme not in {"http", "https"}:
-        return False, f"blocked scheme: {parsed.scheme or 'missing'}"
-
-    host = parsed.hostname
-    if not host:
-        return False, "missing host"
-
-    host_l = host.lower().rstrip(".")
-    if host_l in {"localhost"} or host_l.endswith(".localhost") or host_l.endswith(".local"):
-        return False, f"blocked local host: {host}"
-
-    try:
-        if _is_blocked_ip(host_l):
-            return False, f"blocked IP: {host}"
-    except Exception:
-        pass
-
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except OSError as e:
-        return False, f"DNS error: {e}"
-
-    for info in infos:
-        ip_text = info[4][0]
-        if _is_blocked_ip(ip_text):
-            return False, f"blocked resolved IP: {ip_text}"
-
-    return True, "ok"
+        resolve_target(url)
+        return True, "ok"
+    except BlockedURL as exc:
+        return False, str(exc)
 
 
 class TextExtractor(HTMLParser):
@@ -147,16 +106,12 @@ def extract_readable_text(html):
 
 def fetch_full_text(url, max_chars=DEFAULT_MAX_CHARS):
     domain = get_domain(url)
-    ok, reason = is_safe_fetch_url(url)
-    if not ok:
-        return {"text": "", "method": "blocked", "tokens": 0, "error": reason}
     if domain in SKIP_DOMAINS:
         return {"text": "", "method": "skipped", "tokens": 0, "error": f"domain {domain} in skip list"}
 
     try:
         headers = {"Accept": "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT}
-        req = Request(url, headers=headers)
-        with urlopen(req, timeout=TIMEOUT) as resp:
+        with open_url(url, headers=headers, timeout=TIMEOUT) as resp:
             content_type = resp.headers.get("Content-Type", "")
             token_header = resp.headers.get("x-markdown-tokens", "")
             raw = resp.read()
@@ -177,6 +132,8 @@ def fetch_full_text(url, max_chars=DEFAULT_MAX_CHARS):
 
             return {"text": extracted[:max_chars], "method": "html-extract", "tokens": len(extracted[:max_chars]) // 4, "error": None}
 
+    except BlockedURL as e:
+        return {"text": "", "method": "blocked", "tokens": 0, "error": str(e)}
     except HTTPError as e:
         return {"text": "", "method": "error", "tokens": 0, "error": f"HTTP {e.code}"}
     except URLError as e:

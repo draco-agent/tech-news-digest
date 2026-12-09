@@ -321,13 +321,14 @@ def fetch_feed_with_retry(source: Dict[str, Any], cutoff: datetime, no_cache: bo
             now = time.time()
             ttl_seconds = RSS_CACHE_TTL_HOURS * 3600
             
-            if cache_entry and not no_cache and (now - cache_entry.get("ts", 0)) < ttl_seconds:
+            if cache_entry and "raw_content" in cache_entry and not no_cache and (now - cache_entry.get("ts", 0)) < ttl_seconds:
                 if cache_entry.get("etag"):
                     req_headers["If-None-Match"] = cache_entry["etag"]
                 if cache_entry.get("last_modified"):
                     req_headers["If-Modified-Since"] = cache_entry["last_modified"]
             
             req = Request(url, headers=req_headers)
+            not_modified = False
             try:
                 with _host_semaphore(url):
                     with urlopen(req, timeout=TIMEOUT) as resp:
@@ -346,22 +347,23 @@ def fetch_feed_with_retry(source: Dict[str, Any], cutoff: datetime, no_cache: bo
             except URLError as e:
                 if hasattr(e, 'code') and e.code == 304:
                     logging.info(f"⏭ {name}: not modified (304)")
-                    cached_articles = list((cache_entry or {}).get("articles", []))
-                    return {
-                        "source_id": source_id,
-                        "source_type": "rss",
-                        "name": name,
-                        "url": url,
-                        "priority": priority,
-                        "topics": topics,
-                        "status": "ok",
-                        "attempts": attempt + 1,
-                        "not_modified": True,
-                        "count": len(cached_articles),
-                        "articles": cached_articles,
-                    }
-                raise
-                
+                    not_modified = True
+                    if cache_entry and "raw_content" in cache_entry:
+                        content = cache_entry["raw_content"]
+                        final_url = cache_entry.get("final_url", url)
+                    else:
+                        # Legacy caches held window-filtered articles. Never send
+                        # validators for them; tolerate unsolicited 304 narrowly.
+                        cached_articles = [dict(a, topics=topics[:]) for a in (cache_entry or {}).get("articles", [])
+                                           if (parse_date_regex(a.get("date", "")) or datetime.min.replace(tzinfo=timezone.utc)) >= cutoff
+                                           and validate_article_domain(a.get("link", ""), source)]
+                        return {"source_id": source_id, "source_type": "rss", "name": name,
+                                "url": url, "priority": priority, "topics": topics,
+                                "status": "ok", "attempts": attempt + 1, "not_modified": True,
+                                "count": len(cached_articles), "articles": cached_articles}
+                else:
+                    raise
+
             articles = parse_feed(content, cutoff, final_url)
             
             # Tag articles with topics and validate domains
@@ -378,7 +380,7 @@ def fetch_feed_with_retry(source: Dict[str, Any], cutoff: datetime, no_cache: bo
                     if _rss_cache is None:
                         _rss_cache = {}
                     existing = _rss_cache.get(url, {})
-                    existing.update({"articles": articles, "count": len(articles), "ts": now})
+                    existing.update({"raw_content": content, "final_url": final_url, "articles": articles, "count": len(articles), "ts": now})
                     _rss_cache[url] = existing
                     _rss_cache_dirty = True
             
@@ -391,6 +393,7 @@ def fetch_feed_with_retry(source: Dict[str, Any], cutoff: datetime, no_cache: bo
                 "topics": topics,
                 "status": "ok",
                 "attempts": attempt + 1,
+                "not_modified": not_modified,
                 "count": len(articles),
                 "articles": articles,
             }
@@ -505,18 +508,7 @@ Examples:
     args = parser.parse_args()
     logger = setup_logging(args.verbose)
     
-    # Resume support: skip if output exists, is valid JSON, and < 1 hour old
-    if args.output and args.output.exists() and not args.force:
-        try:
-            age_seconds = time.time() - args.output.stat().st_mtime
-            if age_seconds < 3600:
-                with open(args.output, 'r') as f:
-                    json.load(f)  # validate JSON
-                logger.info(f"Skipping (cached output exists): {args.output}")
-                return 0
-        except (json.JSONDecodeError, OSError):
-            pass
-    
+
     # Auto-generate unique output path if not specified
     if not args.output:
         fd, temp_path = tempfile.mkstemp(prefix="tech-news-digest-rss-", suffix=".json")
@@ -570,7 +562,12 @@ Examples:
         ok_count = sum(1 for r in results if r["status"] == "ok")
         total_articles = sum(r.get("count", 0) for r in results)
 
+        status = ("skipped" if not results else
+                  "error" if not any(r["status"] in ("ok", "partial") for r in results) else
+                  "partial" if any(r["status"] != "ok" for r in results) else
+                  "ok" if total_articles else "empty")
         output = {
+            "status": status,
             "generated": datetime.now(timezone.utc).isoformat(),
             "source_type": "rss",
             "defaults_dir": str(args.defaults),
@@ -591,8 +588,8 @@ Examples:
         logger.info(f"✅ Done: {ok_count}/{len(results)} feeds ok, "
                    f"{total_articles} articles → {args.output}")
         
-        return 0
-        
+        return 1 if status == "error" else 0
+
     except Exception as e:
         logger.error(f"💥 RSS fetch failed: {e}")
         return 1

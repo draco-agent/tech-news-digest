@@ -107,10 +107,12 @@ def update_health(health: Dict[str, Any], sources: list, now: float) -> None:
         # Prune old entries
         health[sid]["checks"] = [c for c in health[sid]["checks"] if c["ts"] > cutoff]
         status = source.get("status")
-        ok = None if status in SKIPPED_STATUSES else status == "ok"
+        ok = None if status in SKIPPED_STATUSES else status in {"ok", "empty", "partial", "degraded"}
         health[sid]["checks"].append({
             "ts": now,
             "ok": ok,
+            "status": status,
+            "degraded": status in {"partial", "degraded"},
         })
 
 

@@ -394,6 +394,14 @@ class TwitterApiIoBackend(TwitterBackend):
             })
         return articles
 
+    def _page_has_more_in_window(self, data: dict, cutoff: datetime) -> bool:
+        # Inspect the raw chronological page, including filtered-out tweets.
+        # More older pages are irrelevant once this page reaches the cutoff.
+        dates = [self._parse_date(t.get("createdAt", "")) for t in data.get("tweets", [])]
+        dates = [date for date in dates if date is not None]
+        exhausted = bool(dates) and dates[-1] < cutoff
+        return bool(data.get("has_next_page", False)) and not exhausted
+
     def _fetch_user_tweets(self, source: Dict[str, Any], cutoff: datetime) -> Dict[str, Any]:
         handle = source["handle"].lstrip('@')
         topics = source["topics"]
@@ -424,26 +432,32 @@ class TwitterApiIoBackend(TwitterBackend):
                 )
 
                 # Pagination: fetch one more page if available and all tweets still in window
-                has_next = data.get("has_next_page", False)
+                has_next = self._page_has_more_in_window(data, cutoff)
                 next_cursor = data.get("next_cursor")
                 if has_next and next_cursor and articles:
                     oldest = min(a["date"] for a in articles)
                     if oldest >= cutoff.isoformat():
-                        self._limiter.wait()
-                        page2_params = urlencode({
-                            "userName": handle,
-                            "includeReplies": "false",
-                            "cursor": next_cursor,
-                        })
-                        page2_url = f"{TWITTERAPIIO_BASE}/twitter/user/last_tweets?{page2_params}"
-                        req2 = Request(page2_url, headers=headers)
-                        with urlopen(req2, timeout=TIMEOUT) as resp2:
-                            raw2 = json.loads(resp2.read().decode())
-                        data2 = raw2.get("data", raw2)
-                        articles.extend(self._parse_tweets_page(
-                            data2.get("tweets", []), handle, topics, cutoff
-                        ))
-                        has_next = data2.get("has_next_page", False)
+                        for page_attempt in range(RETRY_COUNT + 1):
+                            try:
+                                self._limiter.wait()
+                                page2_params = urlencode({"userName": handle, "includeReplies": "false", "cursor": next_cursor})
+                                req2 = Request(f"{TWITTERAPIIO_BASE}/twitter/user/last_tweets?{page2_params}", headers=headers)
+                                with urlopen(req2, timeout=TIMEOUT) as resp2:
+                                    raw2 = json.loads(resp2.read().decode())
+                                data2 = raw2.get("data", raw2)
+                                if raw2.get("error") or data2.get("error"):
+                                    raise ValueError(str(raw2.get("error") or data2["error"]))
+                                articles.extend(self._parse_tweets_page(data2.get("tweets", []), handle, topics, cutoff))
+                                has_next = self._page_has_more_in_window(data2, cutoff)
+                                break
+                            except Exception as e:
+                                if page_attempt < RETRY_COUNT:
+                                    time.sleep(RETRY_DELAY * (2 ** page_attempt))
+                                    continue
+                                result = self._make_result(source, articles, attempt)
+                                result.update(status="partial", truncated=True, error=str(e)[:200],
+                                              errors=[{"page": 2, "attempts": page_attempt + 1, "error": str(e)[:200]}])
+                                return result
 
                 # Truncation warning
                 if has_next and articles:
@@ -451,7 +465,11 @@ class TwitterApiIoBackend(TwitterBackend):
                     if oldest >= cutoff.isoformat():
                         logging.warning(f"@{handle}: results may be truncated ({len(articles)} tweets, more available)")
 
-                return self._make_result(source, articles, attempt)
+                result = self._make_result(source, articles, attempt)
+                result.update(truncated=bool(has_next), errors=[])
+                if has_next:
+                    result["status"] = "partial"
+                return result
 
             except HTTPError as e:
                 if e.code == 429:
@@ -488,7 +506,7 @@ class TwitterApiIoBackend(TwitterBackend):
                     logging.info(f"[{done}/{total}] ✅ @{result['handle']}: {result['count']} tweets"
                                  + (f" (top: {result['articles'][0]['metrics']['like_count']}❤️)" if result['articles'] else ""))
                 else:
-                    logging.warning(f"[{done}/{total}] ❌ @{result['handle']}: {result['error']}")
+                    logging.warning(f"[{done}/{total}] ❌ @{result['handle']}: {result.get('error', result['status'])}")
 
         return results
 
@@ -657,7 +675,7 @@ class GetXApiBackend(TwitterBackend):
                     logging.info(f"[{done}/{total}] ✅ @{result['handle']}: {result['count']} tweets"
                                  + (f" (top: {result['articles'][0]['metrics']['like_count']}❤️)" if result['articles'] else ""))
                 else:
-                    logging.warning(f"[{done}/{total}] ❌ @{result['handle']}: {result['error']}")
+                    logging.warning(f"[{done}/{total}] ❌ @{result['handle']}: {result.get('error', result['status'])}")
 
         return results
 
@@ -821,17 +839,6 @@ Examples:
     args = parser.parse_args()
     logger = setup_logging(args.verbose)
 
-    # Resume support: skip if output exists, is valid JSON, and < 1 hour old
-    if args.output and args.output.exists() and not args.force:
-        try:
-            age_seconds = time.time() - args.output.stat().st_mtime
-            if age_seconds < 3600:
-                with open(args.output, 'r') as f:
-                    json.load(f)
-                logger.info(f"Skipping (cached output exists): {args.output}")
-                return 0
-        except (json.JSONDecodeError, OSError):
-            pass
 
     # Resolve backend: CLI arg > env var > default (auto)
     backend_name = args.backend or os.getenv("TWITTER_API_BACKEND", "auto")
@@ -848,6 +855,7 @@ Examples:
             "sources_ok": 0,
             "total_articles": 0,
             "sources": [],
+            "status": "skipped",
             "skipped_reason": f"No credentials for backend '{backend_name}'"
         }
         output_path = args.output or Path("/tmp/td-twitter.json")
@@ -885,7 +893,12 @@ Examples:
         ok_count = sum(1 for r in results if r["status"] == "ok")
         total_tweets = sum(r.get("count", 0) for r in results)
 
+        status = ("skipped" if not results else
+                  "error" if not any(r["status"] in ("ok", "partial") for r in results) else
+                  "partial" if any(r["status"] != "ok" for r in results) else
+                  "ok" if total_tweets else "empty")
         output = {
+            "status": status,
             "generated": datetime.now(timezone.utc).isoformat(),
             "source_type": "twitter",
             "backend": backend_name,
@@ -906,7 +919,7 @@ Examples:
         logger.info(f"✅ Done: {ok_count}/{len(results)} accounts ok, "
                    f"{total_tweets} tweets → {args.output}")
 
-        return 0
+        return 1 if status == "error" else 0
 
     except Exception as e:
         logger.error(f"💥 Twitter fetch failed: {e}")

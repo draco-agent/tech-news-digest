@@ -22,6 +22,21 @@ class TestSourceHealthHelpers(unittest.TestCase):
         self.assertGreater(len(data), 0)
         self.assertTrue(all(item["source_id"].startswith("web-") for item in data))
 
+    def test_usable_partial_empty_and_skipped_preserve_health_semantics(self):
+        import logging
+        health = {}
+        now = 1_800_000_000
+        statuses = ('partial', 'degraded', 'empty', 'ok', 'skipped', 'error')
+        for tick in (now, now + 1):
+            source_health.update_health(health, [dict(source_id=s, status=s) for s in statuses], tick)
+        for status in statuses:
+            checks = health[status]['checks']
+            expected = None if status == 'skipped' else status != 'error'
+            self.assertEqual([c['ok'] for c in checks], [expected, expected])
+            self.assertEqual([c['status'] for c in checks], [status, status])
+            self.assertEqual([c['degraded'] for c in checks], [status in ('partial', 'degraded')] * 2)
+        self.assertEqual(source_health.report_unhealthy(health, logging.getLogger('test')), 1)
+
     def test_interface_status_is_skipped_not_failed(self):
         health = {}
         now = 1_800_000_000

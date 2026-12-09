@@ -26,7 +26,7 @@ class TestRssConditionalCache(unittest.TestCase):
             {
                 "title": "Cached article",
                 "link": "https://example.test/a",
-                "date": "2026-01-01T00:00:00+00:00",
+                "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "topics": ["llm"],
             }
         ]

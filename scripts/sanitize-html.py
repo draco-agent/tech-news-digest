@@ -20,6 +20,9 @@ import html
 import re
 import sys
 import logging
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from markdown_inline import render_inline
 from urllib.parse import urlparse
 
 
@@ -140,41 +143,9 @@ def markdown_to_safe_html(md_content: str) -> str:
 
 
 def _process_inline(text: str) -> str:
-    """Render raw markdown tokens once, escaping every text/attribute value.
-
-    Consume labelled links before angle autolinks so Discord's [label](<url>)
-    cannot be rewritten into HTML and then mistaken for an unsafe URL. Never
-    run markdown substitutions over generated HTML (or over code/URL content).
-    """
-    tokens = re.compile(
-        r'`(?P<code>[^`]+)`'
-        r'|\[(?P<label>[^\]\n]+)\]\('
-        r'(?:<(?P<suppressed>[^<>\n]+)>|(?P<url>(?:[^()\n]|\([^()\n]*\))+))\)'
-        r'|<(?P<angle>https?://[^<>\n]+)>'
-        r'|\*\*(?P<bold>.+?)\*\*'
-    )
-    parts = []
-    position = 0
-    for match in tokens.finditer(text):
-        parts.append(escape(text[position:match.start()]))
-        if match.group('code') is not None:
-            parts.append('<code style="font-size:12px;color:#888;background:#f4f4f4;padding:2px 6px;border-radius:3px">' + escape(match.group('code')) + '</code>')
-        elif match.group('bold') is not None:
-            parts.append('<strong>' + _process_inline(match.group('bold')) + '</strong>')
-        else:
-            url = (match.group('suppressed') or match.group('url') or match.group('angle')).strip()
-            label = match.group('label')
-            if is_safe_url(url):
-                if label is None:
-                    label = urlparse(url).netloc or url
-                parts.append(f'<a href="{escape(url)}" style="color:#0969da;font-size:13px">{escape(label)}</a>')
-            else:
-                parts.append(escape(label if label is not None else url))
-        position = match.end()
-    parts.append(escape(text[position:]))
-    result = ''.join(parts)
-    return result
-
+    return render_inline(text, is_safe_url,
+        code_attrs=' style="font-size:12px;color:#888;background:#f4f4f4;padding:2px 6px;border-radius:3px"',
+        link_attrs=' style="color:#0969da;font-size:13px"')
 
 def main():
     parser = argparse.ArgumentParser(

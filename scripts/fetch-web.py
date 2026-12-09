@@ -339,7 +339,8 @@ def search_topic_brave(topic: Dict[str, Any], api_key: str, freshness: Optional[
     
     return {
         'topic_id': topic_id,
-        'status': 'ok',
+        'status': ('error' if not any(q['status'] == 'ok' for q in query_stats) else
+                   'partial' if any(q['status'] != 'ok' for q in query_stats) else 'ok'),
         'queries_executed': len(queries),
         'queries_ok': sum(1 for q in query_stats if q['status'] == 'ok'),
         'query_stats': query_stats,
@@ -434,7 +435,7 @@ def search_topic_tavily(topic: Dict[str, Any], api_key: str, days: Optional[int]
     ok_count = sum(1 for s in query_stats if s["status"] == "ok")
     return {
         "topic": topic_id,
-        "status": "ok" if ok_count > 0 else "error",
+        "status": "error" if not ok_count else "partial" if ok_count < len(queries) else "ok",
         "queries": len(queries),
         "queries_ok": ok_count,
         "count": len(all_results),
@@ -498,6 +499,16 @@ def convert_freshness(hours: int) -> str:
         return "py"  # past year
 
 
+def collection_status(results):
+    if not results:
+        return "skipped"
+    if not any(r["status"] in ("ok", "partial") for r in results):
+        return "error"
+    if any(r["status"] != "ok" for r in results):
+        return "partial"
+    return "ok" if any(r.get("count", 0) for r in results) else "empty"
+
+
 def main():
     """Main web search function."""
     parser = argparse.ArgumentParser(
@@ -555,18 +566,7 @@ Examples:
     args = parser.parse_args()
     logger = setup_logging(args.verbose)
     
-    # Resume support: skip if output exists, is valid JSON, and < 1 hour old
-    if args.output and args.output.exists() and not args.force:
-        try:
-            age_seconds = time.time() - args.output.stat().st_mtime
-            if age_seconds < 3600:
-                with open(args.output, 'r') as f:
-                    json.load(f)
-                logger.info(f"Skipping (cached output exists): {args.output}")
-                return 0
-        except (json.JSONDecodeError, OSError):
-            pass
-    
+
     # Auto-generate unique output path if not specified
     if not args.output:
         fd, temp_path = tempfile.mkstemp(prefix="tech-news-digest-web-", suffix=".json")
@@ -646,6 +646,7 @@ Examples:
                 "config_dir": str(args.config) if args.config else None,
                 "freshness": args.freshness,
                 "api_used": "tavily",
+                "status": collection_status(results),
                 "topics_total": len(topics),
                 "topics_ok": ok_topics,
                 "total_articles": total_articles,
@@ -656,7 +657,7 @@ Examples:
                 json.dump(output, f, indent=2, ensure_ascii=False)
             
             logger.info(f"\u2705 Done: {ok_topics}/{len(topics)} topics ok, {total_articles} articles → {args.output}")
-            return 0
+            return 1 if output["status"] == "error" else 0
         
         elif use_brave:
             # Set fallback keys for rotation on search errors
@@ -703,6 +704,7 @@ Examples:
                 "config_dir": str(args.config) if args.config else None,
                 "freshness": args.freshness,
                 "api_used": "brave",
+                "status": collection_status(results),
                 "topics_total": len(results),
                 "topics_ok": ok_topics,
                 "total_articles": total_articles,
@@ -729,6 +731,8 @@ Examples:
                 "config_dir": str(args.config) if args.config else None,
                 "freshness": args.freshness,
                 "api_used": "interface",
+                "status": "error" if brave_keys or tavily_key else "skipped",
+                "skipped_reason": "Search backend unavailable; interface only, no collection performed",
                 "topics_total": len(results),
                 "topics_ok": 0,  # Requires manual execution
                 "total_articles": 0,
@@ -750,7 +754,7 @@ Examples:
             f.write(json_str)
 
         logger.info(f"Output written to: {args.output}")
-        return 0
+        return 1 if output["status"] == "error" else 0
         
     except Exception as e:
         logger.error(f"💥 Web search failed: {e}")

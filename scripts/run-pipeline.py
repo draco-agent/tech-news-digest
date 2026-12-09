@@ -19,6 +19,8 @@ Usage:
 """
 
 import json
+import hashlib
+from datetime import datetime, timezone
 import sys
 import os
 import subprocess
@@ -72,10 +74,21 @@ def run_step(
 
         # Try to read output stats
         count = 0
+        semantic_status = "ok"
         if ok and output_path.exists():
             try:
                 with open(output_path) as f:
                     data = json.load(f)
+                semantic_status = data.get("status", "ok")
+                # Older collectors (notably Reddit) expose only per-source status.
+                sources = data.get("sources", data.get("subreddits", []))
+                if "status" not in data and sources:
+                    usable = sum(s.get("status") in ("ok", "partial") for s in sources)
+                    semantic_status = ("error" if not usable else
+                                       "partial" if any(s.get("status") != "ok" for s in sources) else "ok")
+                elif "status" not in data and data.get("skipped_reason"):
+                    semantic_status = "skipped"
+                ok = semantic_status != "error"
                 count = (
                     data.get("total_articles")
                     or data.get("total_posts")
@@ -84,12 +97,14 @@ def run_step(
                     or data.get("total")
                     or 0
                 )
-            except (json.JSONDecodeError, OSError):
-                pass
+            except (json.JSONDecodeError, OSError, AttributeError):
+                ok = False
+        elif ok:
+            ok = False
 
         return {
             "name": name,
-            "status": "ok" if ok else "error",
+            "status": semantic_status if ok else "error",
             "elapsed_s": round(elapsed, 1),
             "count": count,
             "stderr_tail": (result.stderr or "").strip().split("\n")[-3:] if not ok else [],
@@ -113,6 +128,40 @@ def run_step(
             "count": 0,
             "stderr_tail": [str(e)],
         }
+
+
+def step_provenance(script, step_args, args):
+    """Fingerprint invocation and config contents, never store credentials."""
+    configs = {}
+    for directory in (args.defaults, args.config):
+        if directory:
+            directory = directory.resolve()
+            configs[str(directory)] = {
+                str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in sorted(directory.rglob("*.json")) if path.is_file()
+            }
+    env_names = ("TWITTER_API_BACKEND", "WEB_SEARCH_BACKEND", "BRAVE_PLAN")
+    env: Dict[str, Any] = {key: os.getenv(key) for key in env_names}
+    for key in ("GETX_API_KEY", "TWITTERAPI_IO_KEY", "X_BEARER_TOKEN", "GITHUB_TOKEN", "BRAVE_API_KEY", "BRAVE_API_KEYS", "TAVILY_API_KEY"):
+        env[key] = bool(os.getenv(key))
+    payload = {"script": script, "args": step_args, "configs": configs,
+               "hours": args.hours, "freshness": args.freshness, "env": env}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def read_reusable(path, signature):
+    try:
+        data = json.loads(path.read_text())
+        record = json.loads(path.with_suffix(".provenance.json").read_text())
+        generated = datetime.fromisoformat(data["generated"].replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - generated).total_seconds()
+        if (data.get("status") not in ("ok", "empty") or not 0 <= age < 3600
+                or record.get("signature") != signature
+                or record.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest()):
+            return None
+        return data
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def main() -> int:
@@ -198,22 +247,35 @@ def main() -> int:
          tmp_web),
     ]
 
-    # Filter steps by --skip and --reuse-dir
+    # Only validated, selected outputs may enter merge/health.
     active_steps = []
+    step_results = []
+    valid_inputs = set()
+    health_inputs = set()
+    signatures = {}
     for step_key, name, script, step_args, out_path in steps:
         if step_key in skip_steps:
             logger.info(f"  ⏭️  {name}: skipped (--skip)")
+            step_results.append(dict(name=name, status="skipped", count=0, elapsed_s=0, stderr_tail=[], reused=False))
             continue
-        if args.reuse_dir and out_path.exists() and not args.force:
-            logger.info(f"  ♻️  {name}: reusing existing {out_path}")
+        signature = step_provenance(script, step_args, args)
+        signatures[name] = (out_path, signature)
+        reusable = read_reusable(out_path, signature) if args.reuse_dir and not args.force else None
+        if reusable is not None:
+            logger.info(f"  ♻️  {name}: reusing validated {out_path}")
+            valid_inputs.add(out_path)
+            health_inputs.add(out_path)
+            step_results.append(dict(name=name, status=reusable["status"], count=reusable.get("total_articles", reusable.get("total", 0)),
+                                     elapsed_s=0, stderr_tail=[], reused=True, reuse_generated=reusable["generated"], provenance=signature))
             continue
+        # Delete stale output before invoking even legacy collectors' own resume logic.
+        out_path.unlink(missing_ok=True)
         active_steps.append((name, script, step_args, out_path))
 
     logger.info(f"🚀 Starting pipeline: {len(active_steps)}/{len(steps)} sources, {args.hours}h window, freshness={args.freshness}")
     t_start = time.time()
 
     # Phase 1: Parallel fetch
-    step_results = []
     if active_steps:
         with ThreadPoolExecutor(max_workers=len(active_steps)) as pool:
             futures = {}
@@ -223,6 +285,18 @@ def main() -> int:
 
             for future in as_completed(futures):
                 res = future.result()
+                out_path, signature = signatures[res["name"]]
+                res.update(reused=False, provenance=signature)
+                if out_path.exists():
+                    try:
+                        if isinstance(json.loads(out_path.read_text()), dict):
+                            health_inputs.add(out_path)
+                    except (OSError, ValueError):
+                        pass
+                if res["status"] in ("ok", "empty", "partial") and out_path.exists():
+                    valid_inputs.add(out_path)
+                    record = {"signature": signature, "sha256": hashlib.sha256(out_path.read_bytes()).hexdigest()}
+                    out_path.with_suffix(".provenance.json").write_text(json.dumps(record, indent=2))
                 step_results.append(res)
                 status_icon = {"ok": "✅", "error": "❌", "timeout": "⏰"}.get(res["status"], "?")
                 logger.info(f"  {status_icon} {res['name']}: {res['count']} items ({res['elapsed_s']}s)")
@@ -239,7 +313,7 @@ def main() -> int:
     for flag, path in [("--rss", tmp_rss), ("--twitter", tmp_twitter),
                        ("--github", tmp_github), ("--trending", tmp_trending), ("--reddit", tmp_reddit),
                        ("--web", tmp_web)]:
-        if path.exists():
+        if path in valid_inputs:
             merge_args += [flag, str(path)]
     if args.archive_dir:
         merge_args += ["--archive-dir", str(args.archive_dir)]
@@ -263,7 +337,7 @@ def main() -> int:
     health_output = Path(_run_dir) / "health.json"
     health_args = []
     for flag, path in [("--rss", tmp_rss), ("--twitter", tmp_twitter), ("--github", tmp_github), ("--reddit", tmp_reddit), ("--web", tmp_web)]:
-        if path.exists():
+        if path in health_inputs:
             health_args += [flag, str(path)]
     health_args += ["--output", str(health_output)]
     health_args += ["--verbose"] if args.verbose else []
@@ -293,7 +367,11 @@ def main() -> int:
 
     # Write pipeline metadata alongside output for agent consumption
     meta = {
-        "pipeline_version": "1.1.0",
+        "pipeline_version": "1.2.0",
+        "status": ("error" if merge_result["status"] != "ok" or any(r["status"] in ("error", "timeout") for r in step_results) else
+                   "partial" if any(r["status"] == "partial" for r in step_results) else
+                   "ok" if valid_inputs else "skipped"),
+        "merge_inputs": sorted(str(path) for path in valid_inputs),
         "total_elapsed_s": round(total_elapsed, 1),
         "fetch_elapsed_s": round(fetch_elapsed, 1),
         "steps": step_results,
@@ -332,7 +410,7 @@ def main() -> int:
 
     logger.info(f"✅ Done → {args.output}")
 
-    failed_steps = [r for r in step_results if r["status"] != "ok"]
+    failed_steps = [r for r in step_results if r["status"] in ("error", "timeout")]
     if merge_result["status"] != "ok":
         return 1
     if failed_steps:

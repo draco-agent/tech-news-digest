@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Reliability and safety
+- Distinguish failed, partial, empty and skipped collection; reject all-failed source groups. Preserve successful pages on X pagination failure and detect GitHub rate limits before Atom fallback.
+- Reapply current report windows to raw RSS/GitHub cache responses. Validate reused pipeline inputs against selection, freshness, invocation/config fingerprint and content hash.
+- Validate enrichment redirects and pin connections to verified public DNS addresses while retaining HTTPS hostname verification.
+- Preserve model/version identity, current-format archive continuity and accumulated cross-source provenance during deduplication.
+- Share email/PDF inline-link parsing and retain source URLs in plain-text mail alternatives.
+- Reduce the skill to an entrypoint and outcome/safety contracts. Agents choose authorized collection/rendering/delivery methods; commands and dependencies are not mandatory recipes.
+
 ### Changed
 - Restore weekly multi-section coverage: overview, configured topics in order, concise key releases (≤5), project discovery (≤3), viewpoints/deep reading (≤4), and optional next-week watch (≤3). Retain empty required headings with honest coverage notes; optional security/risk alerts are nonduplicative and urgent alerts follow the overview.
 - Weekly caps are 35 unique items and 10000 body characters excluding URL targets, never quotas. Topic syntheses have an advisory 2–4-item aim and 2–4 concise sentences combining progress, evidence and implications. Watch items need not be experiments; factual claims still need citations.

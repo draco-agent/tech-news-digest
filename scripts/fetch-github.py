@@ -397,7 +397,19 @@ def _is_rate_limited(error: Exception) -> bool:
     code = getattr(error, "code", None)
     if code == 429:
         return True
-    return code == 403 and "rate limit" in str(error).lower()
+    if code != 403:
+        return False
+    headers = {k.lower(): str(v) for k, v in (getattr(error, "headers", None) or {}).items()}
+    if headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers:
+        return True
+    body = getattr(error, "_rate_limit_body", None)
+    if body is None:
+        try:
+            body = error.read(65536).decode("utf-8", errors="replace")
+        except (AttributeError, OSError):
+            body = ""
+        error._rate_limit_body = body
+    return "rate limit" in (str(error) + " " + body).lower()
 
 
 def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_token: Optional[str] = None, no_cache: bool = False) -> Dict[str, Any]:
@@ -431,7 +443,7 @@ def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_t
     now = time.time()
     ttl_seconds = GITHUB_CACHE_TTL_HOURS * 3600
     
-    if cache_entry and not no_cache and (now - cache_entry.get("ts", 0)) < ttl_seconds:
+    if cache_entry and "raw_releases" in cache_entry and not no_cache and (now - cache_entry.get("ts", 0)) < ttl_seconds:
         if cache_entry.get("etag"):
             headers["If-None-Match"] = cache_entry["etag"]
         if cache_entry.get("last_modified"):
@@ -440,6 +452,7 @@ def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_t
     for attempt in range(RETRY_COUNT + 1):
         try:
             req = Request(api_url, headers=headers)
+            not_modified = False
             try:
                 with urlopen(req, timeout=TIMEOUT) as resp:
                     # Update cache
@@ -454,22 +467,19 @@ def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_t
             except HTTPError as e:
                 if e.code == 304:
                     logging.info(f"⏭ {name}: not modified (304)")
-                    cached_articles = list((cache_entry or {}).get("articles", []))
-                    return {
-                        "source_id": source_id,
-                        "source_type": "github",
-                        "name": name,
-                        "repo": repo,
-                        "priority": priority,
-                        "topics": topics,
-                        "status": "ok",
-                        "attempts": attempt + 1,
-                        "not_modified": True,
-                        "count": len(cached_articles),
-                        "articles": cached_articles,
-                    }
-                raise
-            
+                    not_modified = True
+                    if cache_entry and "raw_releases" in cache_entry:
+                        releases_data = cache_entry["raw_releases"]
+                    else:
+                        cached_articles = [dict(a, topics=topics[:]) for a in (cache_entry or {}).get("articles", [])
+                                           if (parse_github_date(a.get("date", "")) or datetime.min.replace(tzinfo=timezone.utc)) >= cutoff]
+                        return {"source_id": source_id, "source_type": "github", "name": name,
+                                "repo": repo, "priority": priority, "topics": topics,
+                                "status": "ok", "attempts": attempt + 1, "not_modified": True,
+                                "count": len(cached_articles), "articles": cached_articles}
+                else:
+                    raise
+
             articles = []
             for release in releases_data[:MAX_RELEASES_PER_REPO]:
                 # Skip drafts and prereleases optionally
@@ -500,7 +510,7 @@ def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_t
                     })
             if cache_entry is not None or not no_cache:
                 existing = cache.get(api_url, {})
-                existing.update({"articles": articles, "count": len(articles), "ts": now})
+                existing.update({"raw_releases": releases_data, "articles": articles, "count": len(articles), "ts": now})
                 cache[api_url] = existing
                 _github_cache_dirty = True
             
@@ -513,6 +523,7 @@ def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_t
                 "topics": topics,
                 "status": "ok",
                 "attempts": attempt + 1,
+                "not_modified": not_modified,
                 "count": len(articles),
                 "articles": articles,
             }
@@ -640,18 +651,7 @@ Environment Variables:
     args = parser.parse_args()
     logger = setup_logging(args.verbose)
     
-    # Resume support: skip if output exists, is valid JSON, and < 1 hour old
-    if args.output and args.output.exists() and not args.force:
-        try:
-            age_seconds = time.time() - args.output.stat().st_mtime
-            if age_seconds < 3600:
-                with open(args.output, 'r') as f:
-                    json.load(f)
-                logger.info(f"Skipping (cached output exists): {args.output}")
-                return 0
-        except (json.JSONDecodeError, OSError):
-            pass
-    
+
     # Auto-generate unique output path if not specified
     if not args.output:
         fd, temp_path = tempfile.mkstemp(prefix="tech-news-digest-github-", suffix=".json")
@@ -702,7 +702,12 @@ Environment Variables:
         ok_count = sum(1 for r in results if r["status"] == "ok")
         total_articles = sum(r.get("count", 0) for r in results)
 
+        status = ("skipped" if not results else
+                  "error" if not any(r["status"] in ("ok", "partial") for r in results) else
+                  "partial" if any(r["status"] != "ok" for r in results) else
+                  "ok" if total_articles else "empty")
         output = {
+            "status": status,
             "generated": datetime.now(timezone.utc).isoformat(),
             "source_type": "github",
             "defaults_dir": str(args.defaults),
@@ -723,8 +728,8 @@ Environment Variables:
         logger.info(f"✅ Done: {ok_count}/{len(results)} repos ok, "
                    f"{total_articles} releases → {args.output}")
         
-        return 0
-        
+        return 1 if status == "error" else 0
+
     except Exception as e:
         logger.error(f"💥 GitHub fetch failed: {e}")
         return 1
@@ -743,7 +748,7 @@ TRENDING_CACHE_PATH = "/tmp/tech-news-digest-trending-cache.json"
 
 
 def fetch_trending_repos(hours: int = 48, github_token: Optional[str] = None,
-                         min_stars: int = 50, per_topic: int = 15) -> List[Dict[str, Any]]:
+                         min_stars: int = 50, per_topic: int = 15, query_stats: Optional[list] = None) -> List[Dict[str, Any]]:
     """Discover recently pushed repositories, sorted by lifetime star totals.
 
     Search results are not measured trending or daily star growth. The function
@@ -760,6 +765,7 @@ def fetch_trending_repos(hours: int = 48, github_token: Optional[str] = None,
         headers["Authorization"] = f"Bearer {github_token}"
 
     all_repos = []
+    query_stats = query_stats if query_stats is not None else []
     seen_repos = set()
 
     for tq in TRENDING_QUERIES:
@@ -771,6 +777,7 @@ def fetch_trending_repos(hours: int = 48, github_token: Optional[str] = None,
             with urlopen(req, timeout=TIMEOUT) as resp:
                 data = json.loads(resp.read().decode())
 
+            query_stats.append({"topic": tq["topic"], "status": "ok"})
             for item in data.get("items", []):
                 full_name = item["full_name"]
                 if full_name in seen_repos:
@@ -798,8 +805,10 @@ def fetch_trending_repos(hours: int = 48, github_token: Optional[str] = None,
             time.sleep(0.5)  # Rate limit courtesy
 
         except HTTPError as e:
+            query_stats.append({"topic": tq["topic"], "status": "error", "error": f"HTTP {e.code}"})
             logging.warning(f"GitHub trending search error [{tq['topic']}]: HTTP {e.code}")
         except Exception as e:
+            query_stats.append({"topic": tq["topic"], "status": "error", "error": str(e)[:200]})
             logging.warning(f"GitHub trending search error [{tq['topic']}]: {e}")
 
     # Sort by lifetime stars, not measured growth.
@@ -821,11 +830,16 @@ def cmd_trending():
 
     setup_logging(args.verbose)
     github_token = resolve_github_token()
-    repos = fetch_trending_repos(args.hours, github_token, args.min_stars, args.per_topic)
+    query_stats = []
+    repos = fetch_trending_repos(args.hours, github_token, args.min_stars, args.per_topic, query_stats)
+    ok = sum(q["status"] == "ok" for q in query_stats)
+    status = "error" if not ok else "partial" if ok < len(query_stats) else "ok" if repos else "empty"
 
     output = {
         "generated": datetime.now(timezone.utc).isoformat(),
         "source_type": "github_trending",
+        "status": status,
+        "query_stats": query_stats,
         "hours": args.hours,
         "min_stars": args.min_stars,
         "total": len(repos),
@@ -836,8 +850,8 @@ def cmd_trending():
     with open(out_path, 'w', encoding='utf-8') as f:
         json.dump(output, f, indent=2, ensure_ascii=False)
 
-    print(f"✅ {len(repos)} trending repos → {out_path}")
-    return 0
+    print(f"{status}: {len(repos)} trending repos → {out_path}")
+    return 1 if status == "error" else 0
 
 
 if __name__ == "__main__":

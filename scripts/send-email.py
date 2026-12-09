@@ -17,18 +17,45 @@ import logging
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import re
-import html as html_lib
 from email.mime.application import MIMEApplication
 from email.utils import formatdate
 from pathlib import Path
 
 
+from html.parser import HTMLParser
+from urllib.parse import urlparse
+
+
+class _PlainTextParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.href = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'a':
+            href = dict(attrs).get('href', '')
+            self.href = href if urlparse(href).scheme in ('http', 'https') else None
+        elif tag == 'br':
+            self.parts.append('\n')
+
+    def handle_endtag(self, tag):
+        if tag == 'a' and self.href:
+            self.parts.append(' <' + self.href + '>')
+            self.href = None
+        elif tag in ('p', 'div', 'li', 'ul', 'ol', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
+            self.parts.append('\n')
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
 def _html_to_plain_text(html_content: str) -> str:
-    """Best-effort plain-text fallback for clients that do not render HTML."""
-    text = re.sub(r"(?i)<br\s*/?>", "\n", html_content)
-    text = re.sub(r"(?i)</(p|div|h[1-6]|li|ul|ol)>", "\n", text)
-    text = re.sub(r"<[^>]+>", "", text)
-    text = html_lib.unescape(text)
+    """Plain-text alternative retaining source labels and HTTP(S) targets."""
+    parser = _PlainTextParser()
+    parser.feed(html_content)
+    parser.close()
+    text = ''.join(parser.parts)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip() or "HTML email body attached."
 
