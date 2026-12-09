@@ -155,7 +155,8 @@ The historical `github_trending` source type and `--trending` flag supply **proj
    - Send only this report; do not concatenate archives/retries. Read back the exact sent messages before claiming success; retry only missing/failed chunks, not the entire batch.
 2. **Email** *(only if `<EMAIL>` is set)*:
    - Convert the validated archived Markdown using `sanitize-html.py`; do not send raw Markdown or interpolate fetched HTML/text into shell arguments.
-   - Generate the PDF from that same Markdown:
+   - Choose an already authorized, available delivery method autonomously: connected email tools, Gmail API/CLI, an existing SMTP client, or the bundled `send-email.py`. The script below is an example, not a required transport. Missing `msmtp`/`sendmail` alone is not proof that email is unavailable; check existing authorized alternatives before declaring failure. Do not install software, change account settings or request new credentials just to follow this example.
+   - Generate the PDF from that same Markdown using an available compatible environment/tool; the bundled renderer is one option. Example commands (adapt the Python environment, paths and sending method to the live environment):
      ```bash
      python3 <SKILL_DIR>/scripts/generate-pdf.py -i <WORKSPACE>/archive/tech-news-digest/<MODE>-<DATE>.md -o /tmp/td-digest.pdf
      python3 <SKILL_DIR>/scripts/sanitize-html.py -i <WORKSPACE>/archive/tech-news-digest/<MODE>-<DATE>.md -o /tmp/td-email.html
@@ -163,7 +164,8 @@ The historical `github_trending` source type and `--trending` flag supply **proj
        --to '<EMAIL>' --subject '<SUBJECT>' \
        --html /tmp/td-email.html --attach /tmp/td-digest.pdf --from '<EMAIL_FROM>'
      ```
-   - Omit `--from` if unset; omit `--attach` if PDF generation fails and log that failure. Use static configured recipients/subjects only. Log delivery failures honestly; never claim an unverified send succeeded.
+   - For this example, omit `--from` if unset and `--attach` if PDF generation fails. For any transport, preserve configured recipients, subject and sender; send the same safe HTML body and attach the PDF when available. Never interpolate fetched content into shell arguments. Log PDF and email failures separately.
+   - Record transport evidence (message ID or per-recipient SMTP acceptance) and read back the exact sent message/body and attachment metadata when the provider supports it. SMTP acceptance is not proof of inbox delivery. On ambiguous timeout, check sent records before retrying; do not send again through another transport unless the first attempt is known not to have been accepted. Never claim unverified delivery success.
    - All formats must contain the same selected items and judgments; rendering must preserve all sections for the selected mode and does not permit additional selections.
 
 ## Security and Final Operational Log

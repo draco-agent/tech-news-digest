@@ -338,7 +338,7 @@ Place custom configs in `workspace/config/` to override defaults:
 - Plain bullets, bold titles, inline `[来源](<URL>)` links; section-aware chunks ≤1700 characters including numbering.
 
 ### Email Template (`references/templates/email.md`)
-- Convert validated Markdown with `sanitize-html.py`, send the HTML file with `send-email.py`.
+- Convert validated Markdown with `sanitize-html.py`; choose any already authorized, available email transport autonomously (connected tools, Gmail API/CLI, SMTP, or `send-email.py`). The bundled sender is an option, not a requirement; missing one client does not prove email is unavailable. Preserve recipients/body/attachments, verify sent evidence, and check ambiguous outcomes before retrying to avoid duplicate mail.
 - Same selections, no extra metadata sections or operational statistics.
 
 ### PDF Template (`references/templates/pdf.md`)
