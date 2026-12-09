@@ -5,7 +5,7 @@
 **English** | [中文](README_CN.md)
 
 [![Tests](https://github.com/draco-agent/tech-news-digest/actions/workflows/test.yml/badge.svg)](https://github.com/draco-agent/tech-news-digest/actions/workflows/test.yml)
-[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![ClawHub](https://img.shields.io/badge/ClawHub-tech--news--digest-blueviolet)](https://clawhub.com/draco-agent/tech-news-digest)
 [![MIT License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -145,14 +145,14 @@ export REDDIT_CLIENT_SECRET="..."  # Reddit app client secret
 export REDDIT_USERNAME="..."       # Optional, used only in the User-Agent string
 # Other
 export BRAVE_PLAN="free"           # Override Brave rate limit: free|pro
-export TECH_NEWS_DIGEST_STATE_DIR="~/.local/state/tech-news-digest"  # Cache & health history location
+export TECH_NEWS_DIGEST_STATE_DIR="$HOME/.local/state/tech-news-digest"  # Cache & health history location
 ```
 
 ## 📦 Dependencies
 
 ### Core (required)
 
-The skill requires Python 3.8+ and two optional dependencies for enhanced functionality:
+The skill requires Python 3.9+ and two optional dependencies for enhanced functionality:
 
 ```bash
 pip install -r requirements.txt

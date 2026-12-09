@@ -27,6 +27,9 @@ from pathlib import Path
 from typing import Dict, List, Any, Optional
 import threading
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from safe_http import read_limited  # noqa: E402
+
 # Try to import feedparser, fall back to regex parsing
 try:
     import feedparser
@@ -38,6 +41,8 @@ except ImportError:
 TIMEOUT = 30
 MAX_WORKERS = 10
 MAX_ARTICLES_PER_FEED = 20
+MAX_FEED_BYTES = 10 * 1024 * 1024
+FEED_MARKER = re.compile(r"<(?:rss|feed|rdf:RDF)[\s>]", re.IGNORECASE)
 RETRY_COUNT = 2
 RETRY_DELAY = 2.0  # seconds
 RSS_CACHE_TTL_HOURS = 24
@@ -168,7 +173,9 @@ def parse_feed_feedparser(content: str, cutoff: datetime, feed_url: str) -> List
     try:
         feed = feedparser.parse(content)
         
-        for entry in feed.entries[:MAX_ARTICLES_PER_FEED]:
+        for entry in feed.entries:
+            if len(articles) >= MAX_ARTICLES_PER_FEED:
+                break
             title = entry.get('title', '').strip()
             link = entry.get('link', '').strip()
             
@@ -190,10 +197,12 @@ def parse_feed_feedparser(content: str, cutoff: datetime, feed_url: str) -> List
                         if pub_date:
                             break
                             
+            # Resolve first: unsafe schemes resolve to "" and must not yield linkless items.
+            link = resolve_link(link, feed_url)
             if title and link and pub_date and pub_date >= cutoff:
                 articles.append({
                     "title": title[:200],
-                    "link": resolve_link(link, feed_url),
+                    "link": link,
                     "date": pub_date.isoformat(),
                 })
                 
@@ -259,20 +268,18 @@ def parse_feed(content: str, cutoff: datetime, feed_url: str) -> List[Dict[str, 
 
 def _load_rss_cache() -> Dict[str, Any]:
     """Load RSS ETag/Last-Modified cache."""
-    for path in (_rss_cache_path(), "/tmp/tech-news-digest-rss-cache.json"):
-        try:
-            with open(path, 'r') as f:
-                return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            continue
-    return {}
+    try:
+        with open(_rss_cache_path(), 'r') as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def _save_rss_cache(cache: Dict[str, Any]) -> None:
     """Save RSS ETag/Last-Modified cache."""
     try:
-        with open(_rss_cache_path(), 'w') as f:
-            json.dump(cache, f)
+        from config_loader import write_json_atomic
+        write_json_atomic(_rss_cache_path(), cache)
     except Exception as e:
         logging.warning(f"Failed to save RSS cache: {e}")
 
@@ -329,21 +336,16 @@ def fetch_feed_with_retry(source: Dict[str, Any], cutoff: datetime, no_cache: bo
             
             req = Request(url, headers=req_headers)
             not_modified = False
+            etag = last_mod = None
             try:
                 with _host_semaphore(url):
                     with urlopen(req, timeout=TIMEOUT) as resp:
-                        # Update cache with response headers (thread-safe)
+                        # Validators are committed to the cache only after the body
+                        # parses, so a failed read can't leave an ETag without content.
                         etag = resp.headers.get("ETag")
                         last_mod = resp.headers.get("Last-Modified")
-                        if etag or last_mod:
-                            with _rss_cache_lock:
-                                if _rss_cache is None:
-                                    _rss_cache = {}
-                                _rss_cache[url] = {"etag": etag, "last_modified": last_mod, "ts": now}
-                                _rss_cache_dirty = True
-
                         final_url = resp.url if hasattr(resp, 'url') else url
-                        content = resp.read().decode("utf-8", errors="replace")
+                        content = read_limited(resp, MAX_FEED_BYTES).decode("utf-8", errors="replace")
             except URLError as e:
                 if hasattr(e, 'code') and e.code == 304:
                     logging.info(f"⏭ {name}: not modified (304)")
@@ -365,7 +367,10 @@ def fetch_feed_with_retry(source: Dict[str, Any], cutoff: datetime, no_cache: bo
                     raise
 
             articles = parse_feed(content, cutoff, final_url)
-            
+            if not articles and not not_modified and not FEED_MARKER.search(content):
+                # An HTTP 200 HTML error/login page is a broken feed, not a quiet one.
+                raise ValueError("response is not an RSS/Atom feed")
+
             # Tag articles with topics and validate domains
             validated_articles = []
             for article in articles:
@@ -380,6 +385,8 @@ def fetch_feed_with_retry(source: Dict[str, Any], cutoff: datetime, no_cache: bo
                     if _rss_cache is None:
                         _rss_cache = {}
                     existing = _rss_cache.get(url, {})
+                    if not not_modified:
+                        existing.update({"etag": etag, "last_modified": last_mod})
                     existing.update({"raw_content": content, "final_url": final_url, "articles": articles, "count": len(articles), "ts": now})
                     _rss_cache[url] = existing
                     _rss_cache_dirty = True

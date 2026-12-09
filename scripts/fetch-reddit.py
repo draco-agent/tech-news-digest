@@ -342,10 +342,25 @@ Examples:
                 total_posts += result.get('count', 0)
         
         ok_count = sum(1 for r in results if r['status'] == 'ok')
-        
+        usable = sum(1 for r in results if r['status'] in ('ok', 'partial'))
+        if not results:
+            status = "skipped"
+        elif not usable:
+            status = "error"
+        elif ok_count < len(results):
+            status = "partial"
+        else:
+            status = "ok" if total_posts else "empty"
+        now_iso = datetime.now(timezone.utc).isoformat()
+
         output = {
             "source": "reddit",
-            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "source_type": "reddit",
+            # `status`/`generated` match the other collectors so the pipeline can
+            # reuse this output; `fetched_at` stays for existing readers.
+            "status": status,
+            "generated": now_iso,
+            "fetched_at": now_iso,
             "defaults_dir": str(args.defaults),
             "config_dir": str(args.config) if args.config else None,
             "hours": args.hours,
@@ -362,7 +377,7 @@ Examples:
         
         logger.info(f"✅ Fetched {ok_count}/{len(results)} subreddits, {total_posts} posts")
         print(f"Output: {args.output}")
-        return 0
+        return 1 if status == "error" else 0
     
     except Exception as e:
         logger.error(f"💥 Reddit fetch failed: {e}")

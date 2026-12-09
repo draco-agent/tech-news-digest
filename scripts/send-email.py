@@ -95,50 +95,59 @@ def build_message(subject: str, from_addr: str, to_addrs: list,
     msg['From'] = from_addr
     msg['To'] = ', '.join(to_addrs)
     msg['Date'] = formatdate(localtime=True)
-    msg['X-Mailer'] = 'Hermes Agent digest send-email.py'
+    msg['X-Mailer'] = 'tech-news-digest send-email.py'
 
     return msg.as_string()
 
 
-def send_via_msmtp(message: str, to_addrs: list) -> bool:
-    """Send via msmtp (preferred)."""
+# Transport outcomes. Only UNAVAILABLE (binary not installed) is safe to fall
+# back from: after a timeout or crash the first transport may already have
+# accepted the message, and retrying elsewhere would send a duplicate.
+SENT, UNAVAILABLE, REJECTED, UNKNOWN = "sent", "unavailable", "rejected", "unknown"
+
+
+def _run_transport(cmd: list, message: str) -> str:
     try:
-        result = subprocess.run(
-            ['msmtp', '--read-envelope-from'] + to_addrs,
-            input=message.encode('utf-8'),
-            capture_output=True,
-            timeout=30
-        )
-        if result.returncode == 0:
-            return True
-        logging.error(f"msmtp failed: {result.stderr.decode()}")
-        return False
+        result = subprocess.run(cmd, input=message.encode('utf-8'), capture_output=True, timeout=30)
     except FileNotFoundError:
-        logging.debug("msmtp not found")
-        return False
+        logging.debug(f"{cmd[0]} not found")
+        return UNAVAILABLE
+    except subprocess.TimeoutExpired:
+        logging.error(f"{cmd[0]} timed out; delivery state unknown, check the mail log before retrying")
+        return UNKNOWN
     except Exception as e:
-        logging.error(f"msmtp error: {e}")
-        return False
+        logging.error(f"{cmd[0]} error: {e}; delivery state unknown")
+        return UNKNOWN
+    if result.returncode == 0:
+        return SENT
+    logging.error(f"{cmd[0]} failed (exit {result.returncode}): {result.stderr.decode(errors='replace')}")
+    return REJECTED
 
 
-def send_via_sendmail(message: str, to_addrs: list) -> bool:
-    """Send via sendmail (fallback)."""
+def send_via_msmtp(message: str, to_addrs: list) -> str:
+    """Send via msmtp (preferred)."""
+    return _run_transport(['msmtp', '--read-envelope-from', '--'] + to_addrs, message)
+
+
+def send_via_sendmail(message: str, to_addrs: list) -> str:
+    """Send via the first installed sendmail binary (fallback)."""
     for cmd in ['sendmail', '/usr/sbin/sendmail']:
-        try:
-            result = subprocess.run(
-                [cmd, '-t'] + to_addrs,
-                input=message.encode('utf-8'),
-                capture_output=True,
-                timeout=30
-            )
-            if result.returncode == 0:
-                return True
-            logging.error(f"{cmd} failed: {result.stderr.decode()}")
-        except FileNotFoundError:
-            continue
-        except Exception as e:
-            logging.error(f"{cmd} error: {e}")
-    return False
+        outcome = _run_transport([cmd, '-oi', '--'] + to_addrs, message)
+        if outcome != UNAVAILABLE:
+            return outcome
+    return UNAVAILABLE
+
+
+def validate_headers(subject: str, from_addr: str, to_addrs: list) -> list:
+    """Return problems that would allow header or argument injection."""
+    problems = []
+    for label, value in [("subject", subject), ("from", from_addr)] + [("to", a) for a in to_addrs]:
+        if "\r" in value or "\n" in value:
+            problems.append(f"{label} contains a line break")
+    problems += [f"recipient {a!r} starts with '-'" for a in to_addrs if a.startswith("-")]
+    if not to_addrs:
+        problems.append("no recipients")
+    return problems
 
 
 def main():
@@ -175,23 +184,36 @@ Examples:
         to_addrs.extend([a.strip() for a in addr.split(',') if a.strip()])
     
     from_addr = args.from_addr or 'noreply@localhost'
-    
+
+    problems = validate_headers(args.subject, from_addr, to_addrs)
+    if problems:
+        logging.error("Refusing to send: " + "; ".join(problems))
+        return 2
+
     logging.info(f"Building email: {args.subject} → {', '.join(to_addrs)}")
     if args.attach:
-        logging.info(f"Attachment: {args.attach} ({'exists' if args.attach.exists() else 'MISSING'})")
-    
+        if not args.attach.is_file():
+            # An explicitly requested attachment must not silently disappear.
+            logging.error(f"Attachment not found: {args.attach}")
+            return 1
+        logging.info(f"Attachment: {args.attach}")
+
     message = build_message(args.subject, from_addr, to_addrs, args.html, args.attach)
-    
-    # Try msmtp first, then sendmail
-    if send_via_msmtp(message, to_addrs):
-        logging.info("✅ Sent via msmtp")
-        return 0
-    
-    if send_via_sendmail(message, to_addrs):
-        logging.info("✅ Sent via sendmail")
-        return 0
-    
-    logging.error("❌ All send methods failed")
+
+    # Try msmtp first; fall back to sendmail only if msmtp is not installed.
+    for name, send in (("msmtp", send_via_msmtp), ("sendmail", send_via_sendmail)):
+        outcome = send(message, to_addrs)
+        if outcome == SENT:
+            logging.info(f"✅ Sent via {name}")
+            return 0
+        if outcome == UNKNOWN:
+            logging.error(f"❌ {name} outcome unknown; not retrying to avoid a duplicate send")
+            return 3
+        if outcome == REJECTED:
+            logging.error(f"❌ {name} rejected the message")
+            return 1
+
+    logging.error("❌ No mail transport available (msmtp/sendmail not installed)")
     return 1
 
 

@@ -5,7 +5,7 @@
 [English](README.md) | **中文**
 
 [![Tests](https://github.com/draco-agent/tech-news-digest/actions/workflows/test.yml/badge.svg)](https://github.com/draco-agent/tech-news-digest/actions/workflows/test.yml)
-[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![ClawHub](https://img.shields.io/badge/ClawHub-tech--news--digest-blueviolet)](https://clawhub.com/draco-agent/tech-news-digest)
 [![MIT License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -137,7 +137,7 @@ export GITHUB_TOKEN="..."          # 可选。未设置时改用 github.com/<rep
 export REDDIT_CLIENT_ID="..."      # Reddit 应用 client ID
 export REDDIT_CLIENT_SECRET="..."  # Reddit 应用 client secret
 export REDDIT_USERNAME="..."       # 可选，仅用于 User-Agent 字符串
-export TECH_NEWS_DIGEST_STATE_DIR="~/.local/state/tech-news-digest"  # 缓存与健康度记录目录
+export TECH_NEWS_DIGEST_STATE_DIR="$HOME/.local/state/tech-news-digest"  # 缓存与健康度记录目录
 # 其他
 export BRAVE_PLAN="free"           # 覆盖速率限制检测：free|pro
 
@@ -145,7 +145,7 @@ export BRAVE_PLAN="free"           # 覆盖速率限制检测：free|pro
 
 ### 核心依赖
 
-本技能需要 Python 3.8+ 和两个可选依赖以增强功能：
+本技能需要 Python 3.9+ 和两个可选依赖以增强功能：
 
 ```bash
 pip install -r requirements.txt
@@ -167,7 +167,7 @@ pip install weasyprint
 ## 🧪 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 41 个测试，纯标准库
+python -m unittest discover -s tests -v   # 纯标准库测试
 ```
 
 ## 📂 仓库地址

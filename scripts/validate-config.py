@@ -216,7 +216,8 @@ Examples:
         from config_loader import load_merged_sources, load_merged_topics
     
     # File paths
-    schema_path = Path("config/schema.json")
+    # Resolve beside the installed skill so the gate works from any working directory.
+    schema_path = Path(__file__).resolve().parent.parent / "config" / "schema.json"
     
     if args.config:
         logger.info(f"Validating merged configuration: defaults={args.defaults}, config={args.config}")

@@ -17,6 +17,7 @@ import argparse
 import logging
 import time
 import tempfile
+import threading
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.request import urlopen, Request
@@ -31,7 +32,6 @@ MAX_RELEASES_PER_REPO = 20
 RETRY_COUNT = 2
 RETRY_DELAY = 2.0  # seconds
 GITHUB_CACHE_TTL_HOURS = 24
-LEGACY_GITHUB_CACHE_PATH = "/tmp/tech-news-digest-github-cache.json"
 
 ATOM_NS = "{http://www.w3.org/2005/Atom}"
 
@@ -66,30 +66,22 @@ def _generate_github_app_token(app_id: str, install_id: str, key_file: str) -> s
     """
     import subprocess as _sp
 
-    with open(key_file) as f:
-        private_key = f.read()
-
     # Build JWT
     now = int(time.time())
     header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
     payload = _b64url(json.dumps({"iat": now - 60, "exp": now + 600, "iss": app_id}).encode())
     signing_input = f"{header}.{payload}"
 
-    # Sign with openssl (avoids needing PyJWT/cryptography)
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.pem', delete=False) as f:
-        f.write(private_key)
-        tmp_key = f.name
-    try:
-        result = _sp.run(
-            ['openssl', 'dgst', '-sha256', '-sign', tmp_key],
-            input=signing_input.encode(), capture_output=True, timeout=10,
-        )
-        if result.returncode != 0:
-            logging.debug(f"openssl sign failed: {result.stderr.decode()}")
-            return ""
-        signature = _b64url(result.stdout)
-    finally:
-        os.unlink(tmp_key)
+    # Sign with openssl (avoids needing PyJWT/cryptography). openssl reads the
+    # key file in place, so no extra copy of the private key is written to disk.
+    result = _sp.run(
+        ['openssl', 'dgst', '-sha256', '-sign', str(key_file)],
+        input=signing_input.encode(), capture_output=True, timeout=10,
+    )
+    if result.returncode != 0:
+        logging.debug(f"openssl sign failed: {result.stderr.decode()}")
+        return ""
+    signature = _b64url(result.stdout)
 
     jwt = f"{signing_input}.{signature}"
 
@@ -238,40 +230,46 @@ def get_repo_name(repo: str) -> str:
 
 def _load_github_cache() -> Dict[str, Any]:
     """Load GitHub ETag/Last-Modified cache."""
-    for path in (_github_cache_path(), LEGACY_GITHUB_CACHE_PATH):
-        try:
-            with open(path, 'r') as f:
-                return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            continue
-    return {}
+    try:
+        with open(_github_cache_path(), 'r') as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def _save_github_cache(cache: Dict[str, Any]) -> None:
     """Save GitHub ETag/Last-Modified cache."""
     try:
-        with open(_github_cache_path(), 'w') as f:
-            json.dump(cache, f)
+        try:
+            from config_loader import write_json_atomic
+        except ImportError:
+            sys.path.append(str(Path(__file__).resolve().parent))
+            from config_loader import write_json_atomic
+        write_json_atomic(_github_cache_path(), cache)
     except Exception as e:
         logging.warning(f"Failed to save GitHub cache: {e}")
 
 
 _github_cache: Optional[Dict[str, Any]] = None
 _github_cache_dirty = False
+# Releases are fetched from a thread pool; guard the shared cache like fetch-rss.
+_github_cache_lock = threading.RLock()
 
 
 def _get_github_cache(no_cache: bool = False) -> Dict[str, Any]:
     global _github_cache
-    if _github_cache is None:
-        _github_cache = {} if no_cache else _load_github_cache()
-    return _github_cache
+    with _github_cache_lock:
+        if _github_cache is None:
+            _github_cache = {} if no_cache else _load_github_cache()
+        return _github_cache
 
 
 def _flush_github_cache() -> None:
     global _github_cache_dirty
-    if _github_cache_dirty and _github_cache is not None:
-        _save_github_cache(_github_cache)
-        _github_cache_dirty = False
+    with _github_cache_lock:
+        if _github_cache_dirty and _github_cache is not None:
+            _save_github_cache(_github_cache)
+            _github_cache_dirty = False
 
 
 def _html_to_text(html: str) -> str:
@@ -439,7 +437,8 @@ def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_t
     # Add conditional headers from cache
     global _github_cache_dirty
     cache = _get_github_cache(no_cache)
-    cache_entry = cache.get(api_url)
+    with _github_cache_lock:
+        cache_entry = cache.get(api_url)
     now = time.time()
     ttl_seconds = GITHUB_CACHE_TTL_HOURS * 3600
     
@@ -453,15 +452,12 @@ def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_t
         try:
             req = Request(api_url, headers=headers)
             not_modified = False
+            etag = last_mod = None
             try:
                 with urlopen(req, timeout=TIMEOUT) as resp:
-                    # Update cache
+                    # Validators are cached only together with a parsed body below.
                     etag = resp.headers.get("ETag")
                     last_mod = resp.headers.get("Last-Modified")
-                    if etag or last_mod:
-                        cache[api_url] = {"etag": etag, "last_modified": last_mod, "ts": now}
-                        _github_cache_dirty = True
-                    
                     content = resp.read().decode("utf-8", errors="replace")
                     releases_data = json.loads(content)
             except HTTPError as e:
@@ -509,10 +505,13 @@ def fetch_releases_with_retry(source: Dict[str, Any], cutoff: datetime, github_t
                         "topics": topics[:],
                     })
             if cache_entry is not None or not no_cache:
-                existing = cache.get(api_url, {})
-                existing.update({"raw_releases": releases_data, "articles": articles, "count": len(articles), "ts": now})
-                cache[api_url] = existing
-                _github_cache_dirty = True
+                with _github_cache_lock:
+                    existing = cache.get(api_url, {})
+                    if not not_modified:
+                        existing.update({"etag": etag, "last_modified": last_mod})
+                    existing.update({"raw_releases": releases_data, "articles": articles, "count": len(articles), "ts": now})
+                    cache[api_url] = existing
+                    _github_cache_dirty = True
             
             return {
                 "source_id": source_id,
@@ -744,7 +743,6 @@ TRENDING_QUERIES = [
     {"topic": "frontier-tech", "q": "machine-learning deep-learning in:topics,name,description"},
 ]
 
-TRENDING_CACHE_PATH = "/tmp/tech-news-digest-trending-cache.json"
 
 
 def fetch_trending_repos(hours: int = 48, github_token: Optional[str] = None,

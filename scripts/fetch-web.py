@@ -13,19 +13,23 @@ it provides a JSON interface for agents to use web_search tool.
 """
 
 import json
+import re
 import sys
 import os
 import argparse
 import logging
 import time
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 from urllib.request import urlopen, Request
 from urllib.error import HTTPError
 from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from safe_http import gunzip_limited, read_limited  # noqa: E402
 
 TIMEOUT = 30
 MAX_RESULTS_PER_QUERY = 5
@@ -35,7 +39,25 @@ RETRY_DELAY = 2.0
 # Brave Search API
 BRAVE_API_BASE = "https://api.search.brave.com/res/v1/web/search"
 TAVILY_API_BASE = "https://api.tavily.com/search"
-BRAVE_RATE_LIMIT_CACHE = "/tmp/tech-news-digest-brave-rate-limit.json"
+
+
+def _brave_cache_path() -> Path:
+    from config_loader import get_state_path
+    return get_state_path("brave-rate-limit.json")
+
+
+def _key_fingerprint(key: str) -> str:
+    """Stable, non-secret cache id so reordering BRAVE_API_KEYS keeps state per key."""
+    import hashlib
+    return "key_" + hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
+def _save_brave_cache(cache: Dict[str, Any]) -> None:
+    from config_loader import write_json_atomic
+    try:
+        write_json_atomic(_brave_cache_path(), cache)
+    except OSError:
+        pass
 
 
 def setup_logging(verbose: bool) -> logging.Logger:
@@ -62,11 +84,6 @@ def get_brave_api_keys() -> List[str]:
         return []
     return [k.strip() for k in raw.split(',') if k.strip()]
 
-
-def get_brave_api_key() -> Optional[str]:
-    """Get first available Brave API key (legacy compat)."""
-    keys = get_brave_api_keys()
-    return keys[0] if keys else None
 
 
 def _probe_brave_key(api_key: str) -> Dict[str, Any]:
@@ -119,7 +136,7 @@ def select_brave_key_and_limits(keys: List[str]) -> Tuple[Optional[str], int, in
     # Load cache
     cache = {}
     try:
-        with open(BRAVE_RATE_LIMIT_CACHE, 'r') as f:
+        with open(_brave_cache_path(), 'r') as f:
             cache = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         pass
@@ -127,8 +144,8 @@ def select_brave_key_and_limits(keys: List[str]) -> Tuple[Optional[str], int, in
     now = time.time()
     key_cache = cache.get('keys', {})
 
-    for i, key in enumerate(keys):
-        key_id = f"key_{i}"  # Don't log actual keys
+    for key in keys:
+        key_id = _key_fingerprint(key)  # Don't log actual keys
         cached = key_cache.get(key_id, {})
         cache_age = now - cached.get('ts', 0)
 
@@ -161,30 +178,30 @@ def select_brave_key_and_limits(keys: List[str]) -> Tuple[Optional[str], int, in
 
         logging.info(f"Using Brave {key_id}: {result['qps']} QPS, {result['workers']} workers")
         # Save cache
-        try:
-            cache['keys'] = key_cache
-            with open(BRAVE_RATE_LIMIT_CACHE, 'w') as f:
-                json.dump(cache, f)
-        except OSError:
-            pass
+        cache['keys'] = key_cache
+        _save_brave_cache(cache)
         return key, result['qps'], result['workers']
 
     # All keys exhausted
     logging.warning("All Brave API keys exhausted or errored")
     # Save cache
-    try:
-        cache['keys'] = key_cache
-        with open(BRAVE_RATE_LIMIT_CACHE, 'w') as f:
-            json.dump(cache, f)
-    except OSError:
-        pass
+    cache['keys'] = key_cache
+    _save_brave_cache(cache)
     return None, 0, 0
 
 
-def detect_brave_rate_limit(api_key: str) -> Tuple[int, int]:
-    """Legacy wrapper: detect rate limit for a single key."""
-    _, qps, workers = select_brave_key_and_limits([api_key])
-    return max(qps, 1), max(workers, 1)
+
+def _parse_page_age(value: Any) -> str:
+    """Return an ISO-8601 UTC timestamp from Brave's ``page_age``, or ''."""
+    if not isinstance(value, str) or not value:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def _brave_search_single(query: str, api_key: str, freshness: Optional[str] = None) -> Dict[str, Any]:
@@ -210,21 +227,24 @@ def _brave_search_single(query: str, api_key: str, freshness: Optional[str] = No
     
     req = Request(url, headers=headers)
     with urlopen(req, timeout=TIMEOUT) as resp:
-        raw = resp.read()
+        raw = read_limited(resp)
         # Handle gzip if server sends it anyway
         if raw[:2] == b'\x1f\x8b':
-            import gzip
-            raw = gzip.decompress(raw)
+            raw = gunzip_limited(raw)
         data = json.loads(raw.decode())
         
     results = []
+    fetched_at = datetime.now(timezone.utc).isoformat()
     if 'web' in data and 'results' in data['web']:
         for result in data['web']['results']:
             results.append({
                 'title': result.get('title', ''),
                 'link': result.get('url', ''),
                 'snippet': result.get('description', ''),
-                'date': datetime.now(timezone.utc).isoformat()
+                # Only a provider-supplied publication time counts as `date`;
+                # stamping fetch time here gave every result a recency bonus.
+                'date': _parse_page_age(result.get('page_age')),
+                'fetched_at': fetched_at,
             })
             
     return {
@@ -434,7 +454,7 @@ def search_topic_tavily(topic: Dict[str, Any], api_key: str, days: Optional[int]
 
     ok_count = sum(1 for s in query_stats if s["status"] == "ok")
     return {
-        "topic": topic_id,
+        "topic_id": topic_id,
         "status": "error" if not ok_count else "partial" if ok_count < len(queries) else "ok",
         "queries": len(queries),
         "queries_ok": ok_count,
@@ -485,6 +505,52 @@ def load_topics(defaults_dir: Path, config_dir: Optional[Path] = None) -> List[D
     topics = load_merged_topics(defaults_dir, config_dir)
     logging.info(f"Loaded {len(topics)} topics for web search")
     return topics
+
+
+_NATIVE_FRESHNESS_HOURS = {"pd": 24, "pw": 168, "pm": 720, "py": 8760}
+_UNIT_HOURS = {"h": 1, "d": 24, "w": 168, "m": 720, "y": 8760}
+
+
+def parse_freshness_hours(value: str) -> Optional[int]:
+    """Parse pd/pw/pm/py, 24h, 2d, 1w, 1m or 1y into hours; None if invalid."""
+    text = (value or "").strip().lower()
+    if text in _NATIVE_FRESHNESS_HOURS:
+        return _NATIVE_FRESHNESS_HOURS[text]
+    match = re.fullmatch(r"(\d+)\s*([hdwmy])?", text)
+    if not match or int(match.group(1)) <= 0:
+        return None
+    return int(match.group(1)) * _UNIT_HOURS[match.group(2) or "h"]
+
+
+def brave_freshness_param(value: str, now: Optional[datetime] = None) -> str:
+    """Map a freshness value to Brave's parameter without widening the window.
+
+    Native pd/pw/pm/py pass through; other windows use Brave's explicit
+    ``YYYY-MM-DDtoYYYY-MM-DD`` range (day granularity) instead of rounding
+    48h up to a whole week.
+    """
+    text = (value or "").strip().lower()
+    if text in _NATIVE_FRESHNESS_HOURS:
+        return text
+    hours = parse_freshness_hours(text)
+    if hours is None:
+        logging.warning(f"Unrecognized freshness format '{value}', defaulting to 48h")
+        hours = 48
+    for native, native_hours in _NATIVE_FRESHNESS_HOURS.items():
+        if hours == native_hours:
+            return native
+    now = now or datetime.now(timezone.utc)
+    start = (now - timedelta(hours=hours)).date().isoformat()
+    return f"{start}to{now.date().isoformat()}"
+
+
+def tavily_days_param(value: str) -> int:
+    """Map a freshness value to Tavily's whole-day ``days`` parameter."""
+    hours = parse_freshness_hours(value)
+    if hours is None:
+        logging.warning(f"Unrecognized freshness format '{value}', defaulting to 48h")
+        hours = 48
+    return max(1, -(-hours // 24))
 
 
 def convert_freshness(hours: int) -> str:
@@ -611,22 +677,8 @@ Examples:
         if use_tavily:
             logger.info(f"Using Tavily Search API for {len(topics)} topics")
             
-            # Convert freshness to days for Tavily
-            tavily_days = None
-            if args.freshness in ('pd',):
-                tavily_days = 1
-            elif args.freshness in ('pw',):
-                tavily_days = 7
-            elif args.freshness in ('pm',):
-                tavily_days = 30
-            elif args.freshness in ('py',):
-                tavily_days = 365
-            else:
-                try:
-                    tavily_days = max(1, int(args.freshness.rstrip('h')) // 24)
-                except (ValueError, AttributeError):
-                    tavily_days = 2
-            
+            tavily_days = tavily_days_param(args.freshness)
+
             results = []
             for topic in topics:
                 if not topic.get("search", {}).get("queries"):
@@ -667,21 +719,7 @@ Examples:
             
             delay = 1.0 / max_qps if max_workers == 1 else 0
             
-            # Convert freshness to Brave API format
-            # Accept both Brave native (pd/pw/pm/py) and human-friendly (24h/48h/1w/1m)
-            if args.freshness in ('pd', 'pw', 'pm', 'py'):
-                brave_freshness = args.freshness
-            else:
-                freshness_map = {'1w': 168, '1m': 720, '1y': 8760}
-                if args.freshness in freshness_map:
-                    freshness_hours = freshness_map[args.freshness]
-                else:
-                    try:
-                        freshness_hours = int(args.freshness.rstrip('h'))
-                    except ValueError:
-                        logger.warning(f"Unrecognized freshness format '{args.freshness}', defaulting to 48h")
-                        freshness_hours = 48
-                brave_freshness = convert_freshness(freshness_hours)
+            brave_freshness = brave_freshness_param(args.freshness)
             
             results = []
             for topic in topics:

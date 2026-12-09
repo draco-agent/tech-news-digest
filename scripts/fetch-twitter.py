@@ -35,12 +35,13 @@ from urllib.parse import urlencode
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 TIMEOUT = 30
 MAX_WORKERS = 5  # Lower for API rate limits
 RETRY_COUNT = 2
 RETRY_DELAY = 2.0
 MAX_TWEETS_PER_USER = 20
-ID_CACHE_PATH = "/tmp/tech-news-digest-twitter-id-cache.json"
 ID_CACHE_TTL_DAYS = 7
 
 # Twitter API v2 endpoints
@@ -50,6 +51,12 @@ USER_LOOKUP_ENDPOINT = f"{OFFICIAL_API_BASE}/users/by"
 # twitterapi.io endpoints
 TWITTERAPIIO_BASE = "https://api.twitterapi.io"
 GETXAPI_BASE = "https://api.getxapi.com"
+
+
+def _id_cache_path() -> Path:
+    """Handle→user-ID cache lives in the persistent state dir, not /tmp."""
+    from config_loader import get_state_path
+    return get_state_path("twitter-id-cache.json")
 
 
 def setup_logging(verbose: bool) -> logging.Logger:
@@ -148,16 +155,16 @@ class OfficialBackend(TwitterBackend):
     @staticmethod
     def _load_id_cache() -> Dict[str, Any]:
         try:
-            with open(ID_CACHE_PATH, 'r') as f:
+            with open(_id_cache_path(), 'r') as f:
                 return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError):
             return {}
 
     @staticmethod
     def _save_id_cache(cache: Dict[str, Any]) -> None:
         try:
-            with open(ID_CACHE_PATH, 'w') as f:
-                json.dump(cache, f)
+            from config_loader import write_json_atomic
+            write_json_atomic(_id_cache_path(), cache)
         except Exception as e:
             logging.warning(f"Failed to save ID cache: {e}")
 
@@ -426,6 +433,9 @@ class TwitterApiIoBackend(TwitterBackend):
 
                 # API wraps response in {"data": {...}} envelope
                 data = raw.get("data", raw)
+                if raw.get("error") or (isinstance(data, dict) and data.get("error")):
+                    # An error envelope is a failed request, not an empty timeline.
+                    raise ValueError(str(raw.get("error") or data["error"])[:100])
 
                 articles = self._parse_tweets_page(
                     data.get("tweets", []), handle, topics, cutoff
@@ -435,8 +445,8 @@ class TwitterApiIoBackend(TwitterBackend):
                 has_next = self._page_has_more_in_window(data, cutoff)
                 next_cursor = data.get("next_cursor")
                 if has_next and next_cursor and articles:
-                    oldest = min(a["date"] for a in articles)
-                    if oldest >= cutoff.isoformat():
+                    oldest = min(datetime.fromisoformat(a["date"]) for a in articles)
+                    if oldest >= cutoff:
                         for page_attempt in range(RETRY_COUNT + 1):
                             try:
                                 self._limiter.wait()
@@ -461,8 +471,8 @@ class TwitterApiIoBackend(TwitterBackend):
 
                 # Truncation warning
                 if has_next and articles:
-                    oldest = min(a["date"] for a in articles)
-                    if oldest >= cutoff.isoformat():
+                    oldest = min(datetime.fromisoformat(a["date"]) for a in articles)
+                    if oldest >= cutoff:
                         logging.warning(f"@{handle}: results may be truncated ({len(articles)} tweets, more available)")
 
                 result = self._make_result(source, articles, attempt)
@@ -599,7 +609,8 @@ class GetXApiBackend(TwitterBackend):
                     raw = json.loads(resp.read().decode())
 
                 if raw.get("error"):
-                    return self._make_error(source, str(raw["error"])[:100], attempt)
+                    # Route through the normal retry path instead of failing at once.
+                    raise ValueError(str(raw["error"])[:100])
 
                 articles = self._parse_tweets_page(
                     raw.get("tweets", []), handle, topics, cutoff
@@ -608,6 +619,7 @@ class GetXApiBackend(TwitterBackend):
                 has_more = raw.get("has_more", False)
                 next_cursor = raw.get("next_cursor")
                 
+                page_error = None
                 # Fetch page 2 if more results available (with retry)
                 if has_more and next_cursor and articles:
                     oldest = min(datetime.fromisoformat(a["date"]) for a in articles)
@@ -631,14 +643,23 @@ class GetXApiBackend(TwitterBackend):
                                     time.sleep(RETRY_DELAY * (2 ** page_attempt))
                                 else:
                                     self.logger.warning(f"@{handle}: page 2 failed after {RETRY_COUNT} attempts, keeping page 1 results")
-                                    has_more = False
+                                    page_error = {"page": 2, "attempts": page_attempt + 1, "error": str(e)[:200]}
 
+                truncated = False
                 if has_more and articles:
                     oldest = min(datetime.fromisoformat(a["date"]) for a in articles)
                     if oldest >= cutoff:
+                        truncated = True
                         logging.warning(f"@{handle}: results may be truncated ({len(articles)} tweets, more available)")
 
-                return self._make_result(source, articles, attempt)
+                # Mirror TwitterApiIoBackend: incomplete timelines are partial, not ok.
+                result = self._make_result(source, articles, attempt)
+                result.update(truncated=truncated or page_error is not None, errors=[page_error] if page_error else [])
+                if page_error:
+                    result.update(status="partial", error=page_error["error"])
+                elif truncated:
+                    result["status"] = "partial"
+                return result
 
             except HTTPError as e:
                 if e.code == 429:
@@ -858,7 +879,12 @@ Examples:
             "status": "skipped",
             "skipped_reason": f"No credentials for backend '{backend_name}'"
         }
-        output_path = args.output or Path("/tmp/td-twitter.json")
+        if args.output:
+            output_path = args.output
+        else:
+            fd, temp_path = tempfile.mkstemp(prefix="tech-news-digest-twitter-", suffix=".json")
+            os.close(fd)
+            output_path = Path(temp_path)
         with open(output_path, "w") as f:
             json.dump(empty_result, f, indent=2)
         print(f"Output (empty): {output_path}")
