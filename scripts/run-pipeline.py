@@ -327,9 +327,17 @@ def main() -> int:
     # Phase 3: Enrich high-scoring articles with full text
     if merge_result["status"] == "ok" and args.enrich and "enrich" not in skip_steps:
         logger.info("📰 Enriching top articles with full text...")
-        enrich_args = ["--input", str(args.output), "--output", str(args.output)]
+        # Stage beside the merge so failed enrichment cannot destroy usable data.
+        fd, staged_name = tempfile.mkstemp(prefix=f".{args.output.stem}-enrich-", suffix=".json", dir=args.output.parent)
+        os.close(fd)
+        staged = Path(staged_name)
+        staged.unlink()
+        enrich_args = ["--input", str(args.output)]
         enrich_args += ["--verbose"] if args.verbose else []
-        enrich_result = run_step("Enrich", "enrich-articles.py", enrich_args, args.output, timeout=120, force=False)
+        enrich_result = run_step("Enrich", "enrich-articles.py", enrich_args, staged, timeout=120, force=False)
+        if enrich_result["status"] in ("ok", "partial"):
+            staged.replace(args.output)
+        staged.unlink(missing_ok=True)
     else:
         enrich_result = {"name": "Enrich", "status": "skipped", "elapsed_s": 0, "count": 0, "stderr_tail": []}
 
@@ -369,7 +377,7 @@ def main() -> int:
     meta = {
         "pipeline_version": "1.2.0",
         "status": ("error" if merge_result["status"] != "ok" or any(r["status"] in ("error", "timeout") for r in step_results) else
-                   "partial" if any(r["status"] == "partial" for r in step_results) else
+                   "partial" if any(r["status"] == "partial" for r in step_results) or (args.enrich and "enrich" not in skip_steps and enrich_result["status"] != "ok") else
                    "ok" if valid_inputs else "skipped"),
         "merge_inputs": sorted(str(path) for path in valid_inputs),
         "total_elapsed_s": round(total_elapsed, 1),
@@ -416,6 +424,7 @@ def main() -> int:
     if failed_steps:
         logger.error("❌ Fetch failed for: %s", ", ".join(r["name"] for r in failed_steps))
         return 1
+    # Optional enrichment failure is nonfatal with usable merge; metadata says partial.
     return 0
 
 

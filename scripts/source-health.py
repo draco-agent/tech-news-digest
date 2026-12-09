@@ -86,9 +86,10 @@ def load_source_file_flexible(path: Optional[Path]) -> list:
             # Create synthetic sources from topic results
             synthetic = []
             for topic in data["topics"]:
+                topic_id = topic.get("topic_id") or topic.get("topic") or "unknown"
                 synthetic.append({
-                    "source_id": f"web-{topic.get('topic_id', 'unknown')}",
-                    "name": f"Web: {topic.get('topic_id', 'unknown')}",
+                    "source_id": f"web-{topic_id}",
+                    "name": f"Web: {topic_id}",
                     "status": topic.get("status", "ok"),
                     "articles": topic.get("articles", []),
                 })
