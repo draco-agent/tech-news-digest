@@ -130,7 +130,7 @@ class TestSourceCounts(unittest.TestCase):
 
     def test_rss_count(self):
         counts = get_source_counts()
-        self.assertEqual(counts["rss"], 93)
+        self.assertEqual(counts["rss"], 91)
 
     def test_github_count(self):
         counts = get_source_counts()
