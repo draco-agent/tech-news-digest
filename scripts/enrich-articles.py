@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from safe_http import BlockedURL, resolve_target, open_url
+from safe_http import BlockedURL, ResponseTooLarge, open_url, read_limited, gunzip_limited
 from urllib.parse import urlparse
 from urllib.error import HTTPError, URLError
 
@@ -51,18 +51,10 @@ def setup_logging(verbose=False):
 
 def get_domain(url):
     try:
-        return urlparse(url).netloc.lower().lstrip("www.")
+        host = (urlparse(url).hostname or "").lower()
+        return host[4:] if host.startswith("www.") else host
     except Exception:
         return ""
-
-
-def is_safe_fetch_url(url):
-    """Return (ok, reason) using the same policy as the pinned transport."""
-    try:
-        resolve_target(url)
-        return True, "ok"
-    except BlockedURL as exc:
-        return False, str(exc)
 
 
 class TextExtractor(HTMLParser):
@@ -114,11 +106,10 @@ def fetch_full_text(url, max_chars=DEFAULT_MAX_CHARS):
         with open_url(url, headers=headers, timeout=TIMEOUT) as resp:
             content_type = resp.headers.get("Content-Type", "")
             token_header = resp.headers.get("x-markdown-tokens", "")
-            raw = resp.read()
+            raw = read_limited(resp)
 
             if raw[:2] == b"\x1f\x8b":
-                import gzip
-                raw = gzip.decompress(raw)
+                raw = gunzip_limited(raw)
 
             text = raw.decode("utf-8", errors="replace")
 
@@ -132,6 +123,8 @@ def fetch_full_text(url, max_chars=DEFAULT_MAX_CHARS):
 
             return {"text": extracted[:max_chars], "method": "html-extract", "tokens": len(extracted[:max_chars]) // 4, "error": None}
 
+    except ResponseTooLarge as e:
+        return {"text": "", "method": "too-large", "tokens": 0, "error": str(e)}
     except BlockedURL as e:
         return {"text": "", "method": "blocked", "tokens": 0, "error": str(e)}
     except HTTPError as e:

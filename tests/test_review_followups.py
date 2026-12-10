@@ -46,7 +46,7 @@ class ReviewFollowupTests(unittest.TestCase):
             query = dict(query='film query', status='ok', total=1, results=[dict(title='Film production', snippet='Streaming film', link='https://example.com/film')])
             with patch.object(web, 'search_tavily', return_value=query):
                 results.append(web.search_topic_tavily(topic, 'offline-key'))
-        self.assertEqual([r['topic'] for r in results], ['production', 'streaming'])
+        self.assertEqual([r['topic_id'] for r in results], ['production', 'streaming'])
         # Include Brave's real topic_id shape to preserve both backend contracts.
         results.append(dict(topic_id='awards', status='partial', articles=[]))
         with tempfile.TemporaryDirectory() as root:

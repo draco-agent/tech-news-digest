@@ -30,7 +30,7 @@ def get_state_dir() -> Path:
     """
     override = os.environ.get("TECH_NEWS_DIGEST_STATE_DIR")
     if override:
-        base = Path(override)
+        base = Path(override).expanduser()
     else:
         xdg = os.environ.get("XDG_STATE_HOME")
         base = Path(xdg) / "tech-news-digest" if xdg else Path.home() / ".local" / "state" / "tech-news-digest"
@@ -51,6 +51,25 @@ def get_state_path(filename: str) -> Path:
     return get_state_dir() / filename
 
 
+def write_json_atomic(path, data: Any, **dump_kwargs: Any) -> None:
+    """Write JSON via a sibling temp file + ``os.replace`` so readers never see
+    a torn file if the process dies mid-write."""
+    import tempfile
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, **dump_kwargs)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def load_merged_sources(defaults_dir: Path, config_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     """
     Load and merge sources from defaults and optional user config overlay.
@@ -66,9 +85,10 @@ def load_merged_sources(defaults_dir: Path, config_dir: Optional[Path] = None) -
         1. Load defaults/sources.json as base
         2. If config_dir provided and has sources.json, load user overlay
         3. For each user source:
-           - If id matches default source: user version completely replaces default
+           - "enabled": false on a matching id disables that default (takes precedence)
+           - A matching id WITH "type" is a full definition and replaces the default
+           - A matching id WITHOUT "type" patches the default (e.g. {"id", "enabled": true})
            - If id is new: append to list
-           - If user source has "enabled": false: disable matching default source
     """
     defaults_path = defaults_dir / "sources.json"
     
@@ -134,10 +154,15 @@ def load_merged_sources(defaults_dir: Path, config_dir: Optional[Path] = None) -
                 # User explicitly disables this source
                 merged_sources[source_id]["enabled"] = False
                 logger.debug(f"User disabled source: {source_id}")
-            else:
-                # User replaces entire source config
+            elif "type" in user_source:
+                # A full definition (it declares its type) replaces the default
                 merged_sources[source_id] = user_source.copy()
                 logger.debug(f"User overrode source: {source_id}")
+            else:
+                # A partial entry such as {"id": ..., "enabled": true} patches the
+                # default instead of wiping required fields like type/subreddit.
+                merged_sources[source_id].update(user_source)
+                logger.debug(f"User patched source: {source_id}")
         else:
             # New user source, append
             merged_sources[source_id] = user_source.copy()
@@ -153,9 +178,12 @@ def load_merged_sources(defaults_dir: Path, config_dir: Optional[Path] = None) -
             result.append(merged_sources[source_id])
     
     # Add new user sources
+    default_ids = {s.get("id") for s in default_sources}
+    added = set()
     for user_source in user_sources:
         source_id = user_source.get("id")
-        if source_id and source_id not in [s.get("id") for s in default_sources]:
+        if source_id and source_id not in default_ids and source_id not in added:
+            added.add(source_id)
             result.append(merged_sources[source_id])
     
     logger.info(f"Merged configuration: {len(default_sources)} defaults + {len(user_sources)} user = {len(result)} total sources")
@@ -246,9 +274,12 @@ def load_merged_topics(defaults_dir: Path, config_dir: Optional[Path] = None) ->
             result.append(merged_topics[topic_id])
     
     # Add new user topics
+    default_ids = {t.get("id") for t in default_topics}
+    added = set()
     for user_topic in user_topics:
         topic_id = user_topic.get("id")
-        if topic_id and topic_id not in [t.get("id") for t in default_topics]:
+        if topic_id and topic_id not in default_ids and topic_id not in added:
+            added.add(topic_id)
             result.append(merged_topics[topic_id])
     
     logger.info(f"Merged topics: {len(default_topics)} defaults + {len(user_topics)} user = {len(result)} total topics")

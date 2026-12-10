@@ -14,6 +14,7 @@ import re
 import sys
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+BODY_LIMITS = {"daily": 6500, "weekly": 10000}  # characters, excluding link URL targets
 BULLET = re.compile(r"^( *)([-•])\s+(.+)$")
 MARKDOWN_START = re.compile(r"\[([^\]\n]*)\]\(")
 ANGLE = re.compile(r"<([^<>\s]+)>")
@@ -153,7 +154,8 @@ def repository(text, urls):
         parts = urlsplit(url)
         path = parts.path.strip("/").split("/")
         if parts.hostname and parts.hostname.lower() in ("github.com", "www.github.com") and len(path) >= 2:
-            return "/".join(path[:2]).removesuffix(".git").lower()
+            repo = "/".join(path[:2])
+            return (repo[:-4] if repo.endswith(".git") else repo).lower()
     # Only inspect the label before explanatory prose, not arbitrary slashes.
     label = re.split(r"\s[—–]|\s-\s|：", text, maxsplit=1)[0]
     match = REPO.search(plain(label))
@@ -224,10 +226,10 @@ def validate(text, mode="daily", topic_headings=None):
         raise ValueError("mode must be daily or weekly")
     errors = []
     lines = text.splitlines()
+    size = body_length(text)
+    if size > BODY_LIMITS[mode]:
+        errors.append(f"[body-limit] {size} body characters exceeds {mode} cap {BODY_LIMITS[mode]}")
     if mode == "weekly":
-        size = body_length(text)
-        if size > 10000:
-            errors.append(f"[body-limit] {size} body characters exceeds weekly cap 10000")
         if topic_headings:
             errors.extend(check_topic_headings(lines, topic_headings))
     matches = [BULLET.match(line) for line in lines]

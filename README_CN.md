@@ -5,7 +5,7 @@
 [English](README.md) | **中文**
 
 [![Tests](https://github.com/draco-agent/tech-news-digest/actions/workflows/test.yml/badge.svg)](https://github.com/draco-agent/tech-news-digest/actions/workflows/test.yml)
-[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![ClawHub](https://img.shields.io/badge/ClawHub-tech--news--digest-blueviolet)](https://clawhub.com/draco-agent/tech-news-digest)
 [![MIT License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -103,14 +103,15 @@ cp config/defaults/topics.json workspace/config/tech-news-digest-topics.json
 ```
 
 你的配置文件会与默认配置**合并**：
-- **覆盖**：`id` 匹配的源会被你的版本替换
+- **修补**：`id` 匹配且不含 `type` 时（如 `{"id": "...", "enabled": true}`），只修改给出的字段
+- **替换**：`id` 匹配且包含 `type` 的完整定义会替换默认源
 - **新增**：使用新的 `id` 即可添加自定义源
 - **禁用**：对匹配的 `id` 设置 `"enabled": false`
 
 ```json
 {
   "sources": [
-    {"id": "my-blog", "type": "rss", "enabled": true, "url": "https://myblog.com/feed", "topics": ["llm"]},
+    {"id": "my-blog", "type": "rss", "name": "My Blog", "enabled": true, "priority": false, "url": "https://myblog.com/feed", "topics": ["llm"]},
     {"id": "openai-blog", "enabled": false}
   ]
 }
@@ -137,7 +138,7 @@ export GITHUB_TOKEN="..."          # 可选。未设置时改用 github.com/<rep
 export REDDIT_CLIENT_ID="..."      # Reddit 应用 client ID
 export REDDIT_CLIENT_SECRET="..."  # Reddit 应用 client secret
 export REDDIT_USERNAME="..."       # 可选，仅用于 User-Agent 字符串
-export TECH_NEWS_DIGEST_STATE_DIR="~/.local/state/tech-news-digest"  # 缓存与健康度记录目录
+export TECH_NEWS_DIGEST_STATE_DIR="$HOME/.local/state/tech-news-digest"  # 缓存与健康度记录目录
 # 其他
 export BRAVE_PLAN="free"           # 覆盖速率限制检测：free|pro
 
@@ -145,7 +146,7 @@ export BRAVE_PLAN="free"           # 覆盖速率限制检测：free|pro
 
 ### 核心依赖
 
-本技能需要 Python 3.8+ 和两个可选依赖以增强功能：
+本技能需要 Python 3.9+ 和两个可选依赖以增强功能：
 
 ```bash
 pip install -r requirements.txt
@@ -167,7 +168,7 @@ pip install weasyprint
 ## 🧪 测试
 
 ```bash
-python -m unittest discover -s tests -v   # 41 个测试，纯标准库
+python -m unittest discover -s tests -v   # 纯标准库测试
 ```
 
 ## 📂 仓库地址

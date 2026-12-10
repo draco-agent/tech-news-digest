@@ -45,6 +45,14 @@ def setup_logging(verbose: bool) -> logging.Logger:
     return logging.getLogger(__name__)
 
 
+def output_count(data: Dict[str, Any]) -> int:
+    """Item count across collector output shapes."""
+    for key in ("total_articles", "total_posts", "total_releases", "total_results", "total"):
+        if data.get(key):
+            return data[key]
+    return 0
+
+
 def run_step(
     name: str,
     script: str,
@@ -89,14 +97,7 @@ def run_step(
                 elif "status" not in data and data.get("skipped_reason"):
                     semantic_status = "skipped"
                 ok = semantic_status != "error"
-                count = (
-                    data.get("total_articles")
-                    or data.get("total_posts")
-                    or data.get("total_releases")
-                    or data.get("total_results")
-                    or data.get("total")
-                    or 0
-                )
+                count = output_count(data)
             except (json.JSONDecodeError, OSError, AttributeError):
                 ok = False
         elif ok:
@@ -142,7 +143,8 @@ def step_provenance(script, step_args, args):
             }
     env_names = ("TWITTER_API_BACKEND", "WEB_SEARCH_BACKEND", "BRAVE_PLAN")
     env: Dict[str, Any] = {key: os.getenv(key) for key in env_names}
-    for key in ("GETX_API_KEY", "TWITTERAPI_IO_KEY", "X_BEARER_TOKEN", "GITHUB_TOKEN", "BRAVE_API_KEY", "BRAVE_API_KEYS", "TAVILY_API_KEY"):
+    for key in ("GETX_API_KEY", "TWITTERAPI_IO_KEY", "X_BEARER_TOKEN", "GITHUB_TOKEN", "BRAVE_API_KEY", "BRAVE_API_KEYS",
+                "TAVILY_API_KEY", "REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET", "GH_APP_ID", "GH_APP_INSTALL_ID", "GH_APP_KEY_FILE"):
         env[key] = bool(os.getenv(key))
     payload = {"script": script, "args": step_args, "configs": configs,
                "hours": args.hours, "freshness": args.freshness, "env": env}
@@ -265,7 +267,7 @@ def main() -> int:
             logger.info(f"  ♻️  {name}: reusing validated {out_path}")
             valid_inputs.add(out_path)
             health_inputs.add(out_path)
-            step_results.append(dict(name=name, status=reusable["status"], count=reusable.get("total_articles", reusable.get("total", 0)),
+            step_results.append(dict(name=name, status=reusable["status"], count=output_count(reusable),
                                      elapsed_s=0, stderr_tail=[], reused=True, reuse_generated=reusable["generated"], provenance=signature))
             continue
         # Delete stale output before invoking even legacy collectors' own resume logic.

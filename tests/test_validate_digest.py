@@ -195,8 +195,9 @@ class DigestValidatorTests(unittest.TestCase):
         self.valid(boundary, "weekly")
         self.invalid(boundary + "中", "body-limit", "weekly")
         self.valid(boundary.replace("https://example.com/news/1", "https://example.com/" + "a" * 12000), "weekly")
-        # Daily validator behavior is intentionally unchanged (editorial cap remains 6500).
-        self.valid(boundary, "daily")
+        daily = text + "中" * (6500 - count)
+        self.valid(daily, "daily")
+        self.invalid(daily + "中", "body-limit", "daily")
 
     def test_weekly_configured_headings(self):
         topics = ["🧪 自定义研究", "🛰️ 自定义硬件"]

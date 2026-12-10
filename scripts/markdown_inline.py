@@ -60,7 +60,9 @@ def render_inline(text, is_safe_url, code_attrs='', link_attrs=''):
         elif match.group('bold') is not None:
             parts.append('<strong>' + render_inline(match.group('bold'), is_safe_url, code_attrs, link_attrs) + '</strong>')
         elif is_safe_url(url):
-            parts.append('<a href="' + html.escape(url, quote=True) + '"' + link_attrs + '>' + html.escape(label, quote=True) + '</a>')
+            # Render bold/code inside the label, but never nested links (<a> in <a>).
+            label_html = render_inline(label, lambda _url: False, code_attrs, link_attrs)
+            parts.append('<a href="' + html.escape(url, quote=True) + '"' + link_attrs + '>' + label_html + '</a>')
         else:
             parts.append(html.escape(label, quote=True))
         position = end

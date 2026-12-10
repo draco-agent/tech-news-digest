@@ -8,11 +8,15 @@ import http.client
 import ipaddress
 import re
 import socket
+import gzip
+import io
 import ssl
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urljoin
 
 MAX_REDIRECTS = 5
+DEFAULT_MAX_BYTES = 5 * 1024 * 1024
+_SSL_CONTEXT = ssl.create_default_context()
 
 
 class BlockedURL(ValueError):
@@ -78,7 +82,7 @@ def open_url(url, headers, timeout, max_redirects=MAX_REDIRECTS):
     for hop in range(max_redirects + 1):
         parsed, host, port, infos = resolve_target(url)
         if parsed.scheme == 'https':
-            connection = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
+            connection = http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CONTEXT)
         else:
             connection = http.client.HTTPConnection(host, port, timeout=timeout)
         # HTTP(S)Connection still sees the hostname; only the socket dial is pinned.
@@ -108,3 +112,31 @@ def open_url(url, headers, timeout, max_redirects=MAX_REDIRECTS):
             return
         finally:
             connection.close()
+
+
+class ResponseTooLarge(ValueError):
+    pass
+
+
+def read_limited(response, max_bytes=DEFAULT_MAX_BYTES):
+    """Read at most ``max_bytes`` from a response; raise if the body is larger."""
+    data = response.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ResponseTooLarge(f'response exceeds {max_bytes} bytes')
+    headers = getattr(response, 'headers', None)
+    declared = headers.get('Content-Length') if headers is not None else None
+    if declared and declared.strip().isdigit() and len(data) < int(declared):
+        # A bounded read returns a short body on early close instead of raising.
+        raise http.client.IncompleteRead(data, int(declared) - len(data))
+    return data
+
+
+def gunzip_limited(data, max_bytes=DEFAULT_MAX_BYTES * 2):
+    """Decompress gzip data without letting a small bomb expand past ``max_bytes``."""
+    # GzipFile reads every member and verifies each trailer (truncation raises
+    # EOFError/BadGzipFile); the cumulative read bound stops decompression bombs.
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+        out = stream.read(max_bytes + 1)
+    if len(out) > max_bytes:
+        raise ResponseTooLarge(f'decompressed body exceeds {max_bytes} bytes')
+    return out

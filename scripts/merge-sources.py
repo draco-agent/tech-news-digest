@@ -31,12 +31,10 @@ SCORE_ENGAGEMENT_VIRAL = 5   # Viral tweet (1000+ likes or 500+ RTs)
 SCORE_ENGAGEMENT_HIGH = 3    # High engagement (500+ likes or 200+ RTs)
 SCORE_ENGAGEMENT_MED = 2     # Medium engagement (100+ likes or 50+ RTs)
 SCORE_ENGAGEMENT_LOW = 1     # Some engagement (50+ likes or 20+ RTs)
-PENALTY_DUPLICATE = -10     # Duplicate/very similar title
 PENALTY_OLD_REPORT = -5     # Already in previous digest
 
 # Deduplication thresholds
 TITLE_SIMILARITY_THRESHOLD = 0.75  # Lowered from 0.85 to catch more duplicates
-DOMAIN_DUPLICATE_THRESHOLD = 0.95
 
 # Fallback ordering when topics.json cannot be read; must match config/defaults/topics.json
 DEFAULT_TOPIC_ORDER = ["llm", "ai-agent", "crypto", "frontier-tech"]
@@ -67,15 +65,38 @@ def load_source_data(file_path: Optional[Path]) -> Dict[str, Any]:
         return {"sources": [], "total_articles": 0}
 
 
+_SUFFIX_SEPARATOR = re.compile(r'\s+[|–—-]\s+|\s*\|\s*')
+
+
+def _strip_publisher_suffix(title: str) -> str:
+    """Drop ONE trailing " | Site" / " - Site" clause if it looks like a publisher.
+
+    Only the last clause is considered, and only when it is short (≤4 words) and
+    carries no digits, so "Project - Version 2.1" and "Statement - Open sourcing
+    weights | The Verge" keep their distinguishing text. Plain string splitting
+    keeps this linear-time (no regex backtracking on long titles).
+    """
+    separators = list(_SUFFIX_SEPARATOR.finditer(title))
+    if not separators:
+        return title
+    last = separators[-1]
+    head, suffix = title[:last.start()], title[last.end():]
+    if head.strip() and suffix.strip() and len(suffix.split()) <= 4 and not any(c.isdigit() for c in suffix):
+        return head
+    return title
+
+
 def normalize_title(title: str) -> str:
     """Normalize title for comparison."""
     # Remove common prefixes/suffixes
     title = re.sub(r'^(RT\s+@\w+:\s*)', '', title, flags=re.IGNORECASE)
-    title = re.sub(r'(?:\s*\|\s*|\s+[–-]\s+)[^|]*$', '', title)  # Remove " | Site Name" endings
+    title = _strip_publisher_suffix(title)
+    # Keep separators inside version numbers so 1.11 and 11.1 stay distinct.
+    title = re.sub(r'(?<=\d)\.(?=\d)', '_', title)
     
     # Normalize whitespace and punctuation
-    title = re.sub(r'\s+', ' ', title).strip()
     title = re.sub(r'[^\w\s]', '', title.lower())
+    title = re.sub(r'\s+', ' ', title).strip()
     
     return title
 
@@ -96,10 +117,15 @@ def calculate_title_similarity(title1: str, title2: str) -> float:
     return SequenceMatcher(None, norm1, norm2).ratio()
 
 
+def _strip_www(host: str) -> str:
+    """Drop a leading ``www.`` label only (not every ``www.`` substring)."""
+    return host[4:] if host.startswith('www.') else host
+
+
 def get_domain(url: str) -> str:
     """Extract domain from URL."""
     try:
-        return urlparse(url).netloc.lower().replace('www.', '')
+        return _strip_www(urlparse(url).netloc.lower())
     except Exception:
         return ''
 
@@ -122,7 +148,7 @@ def normalize_url(url: str) -> str:
     """
     try:
         parsed = urlparse(url)
-        domain = parsed.netloc.lower().replace('www.', '')
+        domain = _strip_www(parsed.netloc.lower())
         path = parsed.path.rstrip('/')
         kept = [
             (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
@@ -252,6 +278,14 @@ def _absorb_duplicate(primary: Dict[str, Any], duplicate: Dict[str, Any]) -> Non
         if dup_name and dup_name not in names:
             names.append(dup_name)
 
+    # Keep topic tags from absorbed copies so cross-topic coverage does not
+    # depend on which duplicate happened to score highest.
+    topics = list(primary.get("topics") or [])
+    primary["topics"] = topics
+    for topic in duplicate.get("topics") or []:
+        if topic not in topics:
+            topics.append(topic)
+
 
 def apply_multi_source_bonus(articles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Reward articles corroborated by more than one source type.
@@ -316,20 +350,21 @@ def deduplicate_articles(articles: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     
     # Track which indices have been marked as duplicates
     duplicate_indices: Set[int] = set()
+    norm_titles = [normalize_title(a.get("title", "")) for a in articles]
     
     for i, article in enumerate(articles):
         if i in duplicate_indices:
             continue
         
         title = article.get("title", "")
-        
+        norm_i = norm_titles[i]
+
         # Mark future candidates as duplicates using SequenceMatcher (only within bucket)
         for j in candidates.get(i, set()):
             if j > i and j not in duplicate_indices:
                 other_title = articles[j].get("title", "")
                 # Quick length check — titles with >30% length difference are unlikely duplicates
-                norm_i = normalize_title(title)
-                norm_j = normalize_title(other_title)
+                norm_j = norm_titles[j]
                 if abs(len(norm_i) - len(norm_j)) > 0.3 * max(len(norm_i), len(norm_j), 1):
                     continue
                 similarity = calculate_title_similarity(title, other_title)
@@ -491,7 +526,9 @@ def group_by_topics(articles: List[Dict[str, Any]], dedup_across_topics: bool = 
         sorted_topics = sorted(topics, key=get_topic_priority)
         
         # Create unique article ID for tracking
-        article_id = normalize_title(article.get("title", ""))
+        # Fall back to the URL when a title normalizes to nothing (symbols/emoji only),
+        # so unrelated empty-normalized titles are not collapsed into one.
+        article_id = normalize_title(article.get("title", "")) or normalize_url(article.get("link", "")) or str(id(article))
         
         if dedup_across_topics:
             # Check if this article has already been assigned to a topic
@@ -650,7 +687,7 @@ Examples:
             for article in topic_result.get("articles", []):
                 article["source_type"] = "web"
                 article["source_name"] = "Web Search"
-                article["source_id"] = f"web-{topic_result.get('topic_id', '')}"
+                article["source_id"] = f"web-{topic_result.get('topic_id') or topic_result.get('topic', '')}"
                 # Build a minimal source dict so web articles go through the same scoring
                 web_source = {
                     "source_type": "web",
