@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 def load(name):
@@ -236,6 +237,75 @@ class CacheAndPagingTests(unittest.TestCase):
             error = HTTPError('https://api.github.com/', 403, 'Forbidden', headers, io.BytesIO(body))
             with self.subTest(headers=headers, body=body):
                 self.assertEqual(gh._is_rate_limited(error), limited)
+
+    def test_xfeedapi_requires_explicit_selection_and_its_own_key(self):
+        with patch.dict(tw.os.environ, {"XFEEDAPI_API_KEY": "sample"}, clear=True):
+            self.assertIsNone(tw.select_backend("auto"))
+            self.assertIsInstance(tw.select_backend("xfeedapi"), tw.XFeedApiBackend)
+        with patch.dict(tw.os.environ, {"TWITTERAPI_IO_KEY": "other"}, clear=True):
+            self.assertIsNone(tw.select_backend("xfeedapi"))
+            self.assertIs(type(tw.select_backend("auto")), tw.TwitterApiIoBackend)
+
+    def test_xfeedapi_top_level_cursor_and_window(self):
+        cutoff = datetime(2026, 12, 6, 8, tzinfo=timezone.utc)
+        first = dict(id="1", text="News", createdAt="2026-12-06T09:00:00.001Z")
+        boundary = dict(id="2", text="Update", createdAt="2026-12-06T10:00:00+02:00")
+        old = dict(id="3", text="Older", createdAt="2026-12-06T07:59:59Z")
+        pages = [
+            dict(status="success", data=dict(tweets=[first], pin_tweet=old),
+                 pagination_status="more", has_more=True, next_cursor="a+/ b="),
+            dict(status="success", data=dict(tweets=[boundary, old]),
+                 pagination_status="more", has_more=True, next_cursor="older"),
+        ]
+        requests = []
+
+        def network(req, **kwargs):
+            requests.append(req)
+            return io.BytesIO(json.dumps(pages.pop(0)).encode())
+
+        backend = tw.XFeedApiBackend("sample")
+        with patch.object(tw, "urlopen", side_effect=network), patch.object(backend._limiter, "wait"):
+            result = backend._fetch_user_tweets(SOURCE, cutoff)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([a["tweet_id"] for a in result["articles"]], ["1", "2"])
+        self.assertEqual(len(requests), 2)
+        for req in requests:
+            url = urlsplit(req.full_url)
+            self.assertEqual((url.scheme, url.netloc, url.path),
+                             ("https", "api.xfeedapi.com", "/twitter/user/last_tweets"))
+            self.assertEqual(req.get_header("X-api-key"), "sample")
+            self.assertEqual(parse_qs(url.query)["userName"], ["example"])
+            self.assertEqual(parse_qs(url.query)["includeReplies"], ["false"])
+        self.assertEqual(parse_qs(urlsplit(requests[1].full_url).query)["cursor"], ["a+/ b="])
+
+    def test_xfeedapi_continues_after_filtered_page(self):
+        cutoff = datetime(2026, 12, 6, tzinfo=timezone.utc)
+        repost = dict(id="1", text="Repost", isRetweet=True, createdAt="2026-12-06T09:00:00Z")
+        post = dict(id="2", text="News", createdAt="2026-12-06T08:30:00Z")
+        pages = [
+            dict(status="success", data=dict(tweets=[repost]), pagination_status="more",
+                 has_more=True, next_cursor="next"),
+            dict(status="success", data=dict(tweets=[post]), pagination_status="exhausted",
+                 has_more=False, next_cursor=""),
+        ]
+        backend = tw.XFeedApiBackend("sample")
+        replies = [io.BytesIO(json.dumps(page).encode()) for page in pages]
+        with patch.object(tw, "urlopen", side_effect=replies), patch.object(backend._limiter, "wait"):
+            result = backend._fetch_user_tweets(SOURCE, cutoff)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([a["tweet_id"] for a in result["articles"]], ["2"])
+
+    def test_xfeedapi_stall_keeps_articles_and_marks_partial(self):
+        tweet = dict(id="1", text="News", createdAt="Sun Dec 06 08:00:00 +0000 2026")
+        page = dict(status="success", data=dict(tweets=[tweet]), pagination_status="stalled",
+                    has_next_page=False, next_cursor="")
+        backend = tw.XFeedApiBackend("sample")
+        with patch.object(tw, "urlopen", return_value=io.BytesIO(json.dumps(page).encode())) as fetch:
+            result = backend._fetch_user_tweets(SOURCE, datetime(2026, 12, 6, tzinfo=timezone.utc))
+        fetch.assert_called_once()
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["status"], "partial")
+        self.assertTrue(result["truncated"])
 
     def test_twitter_raw_page_crossing_cutoff_finishes_window(self):
         now = datetime.now(timezone.utc)

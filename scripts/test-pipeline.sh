@@ -68,10 +68,12 @@ OPTIONS:
 
   --twitter-backend NAME
                     Force a specific Twitter API backend
-                    Values: official, twitterapiio, auto
+                    Values: official, getxapi, twitterapiio, xfeedapi, auto
                     official     = X API v2 (needs X_BEARER_TOKEN)
                     twitterapiio = twitterapi.io (needs TWITTERAPI_IO_KEY)
-                    auto         = try twitterapiio first, fallback to official
+                    getxapi      = GetXAPI (needs GETX_API_KEY)
+                    xfeedapi     = XFeedAPI (needs XFEEDAPI_API_KEY)
+                    auto         = getxapi, then twitterapiio, then official
 
   --config DIR      User config overlay directory (optional)
                     Example: --config workspace/config
@@ -92,7 +94,8 @@ EXAMPLES:
 ENVIRONMENT:
   X_BEARER_TOKEN      Official X API v2 bearer token (for --backend official)
   TWITTERAPI_IO_KEY   twitterapi.io API key (for --backend twitterapiio)
-  TWITTER_API_BACKEND Default twitter backend if --backend not given (official|twitterapiio|auto)
+  XFEEDAPI_API_KEY    XFeedAPI key (explicit xfeedapi backend only)
+  TWITTER_API_BACKEND Default twitter backend if --backend not given (official|getxapi|twitterapiio|xfeedapi|auto)
   BRAVE_API_KEY       Brave Search API key (for web fetch)
   GITHUB_TOKEN        GitHub token (optional, increases GitHub API rate limits)
 HELP
@@ -114,6 +117,17 @@ should_run() {
         echo ",$SKIP," | grep -qi ",$type," && return 1
     fi
     return 0
+}
+
+has_twitter_key() {
+    case "${TWITTER_BACKEND:-${TWITTER_API_BACKEND:-auto}}" in
+        xfeedapi)    [ -n "$XFEEDAPI_API_KEY" ] ;;
+        official)    [ -n "$X_BEARER_TOKEN" ] ;;
+        twitterapiio) [ -n "$TWITTERAPI_IO_KEY" ] ;;
+        getxapi)     [ -n "$GETX_API_KEY" ] ;;
+        auto)        [ -n "$X_BEARER_TOKEN" ] || [ -n "$TWITTERAPI_IO_KEY" ] || [ -n "$GETX_API_KEY" ] ;;
+        *)           return 1 ;;
+    esac
 }
 
 run_step() {
@@ -223,11 +237,11 @@ if should_run "twitter"; then
     TWITTER_ARGS=("--defaults" "$DEFAULTS" "--hours" "$HOURS" "--output" "$OUTDIR/twitter.json" "--force" "${EXTRA_ARGS[@]}")
     [ -n "$TWITTER_BACKEND" ] && TWITTER_ARGS+=("--backend" "$TWITTER_BACKEND")
 
-    if [ -n "$X_BEARER_TOKEN" ] || [ -n "$TWITTERAPI_IO_KEY" ]; then
+    if has_twitter_key; then
         run_step "fetch-twitter" python3 "$SCRIPT_DIR/fetch-twitter.py" "${TWITTER_ARGS[@]}"
         validate_json "$OUTDIR/twitter.json" "twitter"
     else
-        echo "⏭  fetch-twitter (no X_BEARER_TOKEN or TWITTERAPI_IO_KEY)"
+        echo "⏭  fetch-twitter (no credentials for selected backend)"
         SKIPPED=$((SKIPPED + 1))
     fi
 else

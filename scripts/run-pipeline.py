@@ -146,6 +146,8 @@ def step_provenance(script, step_args, args):
     for key in ("GETX_API_KEY", "TWITTERAPI_IO_KEY", "X_BEARER_TOKEN", "GITHUB_TOKEN", "BRAVE_API_KEY", "BRAVE_API_KEYS",
                 "TAVILY_API_KEY", "REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET", "GH_APP_ID", "GH_APP_INSTALL_ID", "GH_APP_KEY_FILE"):
         env[key] = bool(os.getenv(key))
+    if script == "fetch-twitter.py" and (args.twitter_backend or env["TWITTER_API_BACKEND"]) == "xfeedapi":
+        env["XFEEDAPI_API_KEY"] = bool(os.getenv("XFEEDAPI_API_KEY"))
     payload = {"script": script, "args": step_args, "configs": configs,
                "hours": args.hours, "freshness": args.freshness, "env": env}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -180,7 +182,7 @@ def main() -> int:
     parser.add_argument("--archive-dir", type=Path, default=None, help="Archive dir for dedup penalty")
     parser.add_argument("--output", "-o", type=Path, default=Path("/tmp/td-merged.json"), help="Final merged output")
     parser.add_argument("--step-timeout", type=int, default=DEFAULT_TIMEOUT, help="Per-step timeout (seconds)")
-    parser.add_argument("--twitter-backend", choices=["official", "twitterapiio", "getxapi", "auto"], default=None, help="Twitter API backend to use")
+    parser.add_argument("--twitter-backend", choices=["official", "twitterapiio", "getxapi", "xfeedapi", "auto"], default=None, help="Twitter API backend to use")
     parser.add_argument("--verbose", "-v", action="store_true")
     parser.add_argument("--force", action="store_true", help="Force re-fetch ignoring caches")
     parser.add_argument("--enrich", action="store_true", help="Enable full-text enrichment for top articles")
