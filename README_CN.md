@@ -121,11 +121,12 @@ cp config/defaults/topics.json workspace/config/tech-news-digest-topics.json
 
 ## 🔧 环境变量
 
+```bash
 # Twitter/X 后端（自动优先级：getxapi > twitterapiio > official）
 export GETX_API_KEY="..."        # GetXAPI
 export TWITTERAPI_IO_KEY="..."   # twitterapi.io
 export X_BEARER_TOKEN="..."      # Twitter/X 官方 API v2
-export TWITTER_API_BACKEND="auto"  # auto|getxapi|twitterapiio|official
+export TWITTER_API_BACKEND="auto"  # auto|getxapi|twitterapiio|xfeedapi|official
 # 网页搜索
 export TAVILY_API_KEY="tvly-xxx"   # Tavily Search API
 export BRAVE_API_KEYS="k1,k2,k3"   # Brave Search API 密钥（逗号分隔用于轮换）
@@ -141,6 +142,9 @@ export REDDIT_USERNAME="..."       # 可选，仅用于 User-Agent 字符串
 export TECH_NEWS_DIGEST_STATE_DIR="$HOME/.local/state/tech-news-digest"  # 缓存与健康度记录目录
 # 其他
 export BRAVE_PLAN="free"           # 覆盖速率限制检测：free|pro
+```
+
+使用 [XFeedAPI 公开时间线](https://xfeedapi.com/docs/user-timeline)时，设置 `XFEEDAPI_API_KEY`，并在 `run-pipeline.py` 中指定 `--twitter-backend xfeedapi`，或在 `fetch-twitter.py` 中指定 `--backend xfeedapi`。也可设置 `TWITTER_API_BACKEND=xfeedapi`。该服务按用量计费，需要显式选择。采集器每两秒请求一次，每个账号最多读取两页。建议先启用少量账号。若为 76 个账号各请求两页，采集时间可能超过 180 秒，可给 `run-pipeline.py` 加上 `--step-timeout 420`。
 
 ## 📦 依赖
 

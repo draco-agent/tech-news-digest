@@ -3,17 +3,18 @@
 Fetch Twitter/X posts from KOL accounts using X API.
 
 Reads sources.json, filters Twitter sources, fetches recent posts using
-either the official X API v2 or twitterapi.io, and outputs structured JSON.
+the selected backend, and outputs structured JSON.
 
 Usage:
     python3 fetch-twitter.py [--config CONFIG_DIR] [--hours 48] [--output FILE] [--verbose]
     python3 fetch-twitter.py --backend twitterapiio  # force twitterapi.io backend
 
 Environment:
-    TWITTER_API_BACKEND - Backend selection: "auto" (default), "getxapi", "twitterapiio", or "official"
+    TWITTER_API_BACKEND - Backend selection: "auto" (default), "getxapi", "twitterapiio", "xfeedapi", or "official"
                         Auto priority: getxapi ($0.001/call) > twitterapi.io (~$5/mo) > official X API
     GETX_API_KEY        - GetXAPI API key (preferred backend, $0.001 per call)
     TWITTERAPI_IO_KEY   - twitterapi.io API key (alternative backend, ~$5/month)
+    XFEEDAPI_API_KEY    - XFeedAPI key (explicit xfeedapi selection only)
     X_BEARER_TOKEN      - Twitter/X official API v2 bearer token (fallback)
 """
 
@@ -354,9 +355,14 @@ class OfficialBackend(TwitterBackend):
 class TwitterApiIoBackend(TwitterBackend):
     """twitterapi.io backend."""
 
+    timeline_url = f"{TWITTERAPIIO_BASE}/twitter/user/last_tweets"
+    qps = 5
+    max_workers = 3
+    continue_when_filtered = False
+
     def __init__(self, api_key: str):
         self.api_key = api_key
-        self._limiter = RateLimiter(qps=5)
+        self._limiter = RateLimiter(qps=self.qps)
 
     @staticmethod
     def _parse_date(date_str: str) -> Optional[datetime]:
@@ -372,7 +378,7 @@ class TwitterApiIoBackend(TwitterBackend):
         articles = []
         for tweet in tweets:
             # Skip retweets
-            if tweet.get("retweeted_tweet"):
+            if tweet.get("retweeted_tweet") or tweet.get("isRetweet") is True:
                 continue
             created_at = self._parse_date(tweet.get("createdAt", ""))
             if not created_at or created_at < cutoff:
@@ -401,13 +407,31 @@ class TwitterApiIoBackend(TwitterBackend):
             })
         return articles
 
+    def _fetch_page(self, handle: str, cursor: Optional[str] = None) -> dict:
+        params = {"userName": handle, "includeReplies": "false"}
+        if cursor:
+            params["cursor"] = cursor
+        req = Request(f"{self.timeline_url}?{urlencode(params)}", headers={"User-Agent": "TechDigest/2.0"})
+        req.add_unredirected_header("X-API-Key", self.api_key)
+        self._limiter.wait()
+        with urlopen(req, timeout=TIMEOUT) as resp:
+            raw = json.loads(resp.read().decode())
+        return self._unpack_page(raw)
+
+    @staticmethod
+    def _unpack_page(raw: dict) -> dict:
+        data = raw.get("data", raw)
+        if raw.get("error") or data.get("error"):
+            raise ValueError(str(raw.get("error") or data["error"])[:100])
+        return data
+
     def _page_has_more_in_window(self, data: dict, cutoff: datetime) -> bool:
         # Inspect the raw chronological page, including filtered-out tweets.
-        # More older pages are irrelevant once this page reaches the cutoff.
         dates = [self._parse_date(t.get("createdAt", "")) for t in data.get("tweets", [])]
         dates = [date for date in dates if date is not None]
-        exhausted = bool(dates) and dates[-1] < cutoff
-        return bool(data.get("has_next_page", False)) and not exhausted
+        if dates and dates[-1] < cutoff:
+            return False
+        return bool(data.get("has_next_page"))
 
     def _fetch_user_tweets(self, source: Dict[str, Any], cutoff: datetime) -> Dict[str, Any]:
         handle = source["handle"].lstrip('@')
@@ -415,69 +439,30 @@ class TwitterApiIoBackend(TwitterBackend):
 
         for attempt in range(RETRY_COUNT + 1):
             try:
-                params = urlencode({
-                    "userName": handle,
-                    "includeReplies": "false",
-                })
-                url = f"{TWITTERAPIIO_BASE}/twitter/user/last_tweets?{params}"
-                headers = {
-                    "X-API-Key": self.api_key,
-                    "User-Agent": "TechDigest/2.0",
-                }
-
-                self._limiter.wait()
-
-                req = Request(url, headers=headers)
-                with urlopen(req, timeout=TIMEOUT) as resp:
-                    raw = json.loads(resp.read().decode())
-
-                # API wraps response in {"data": {...}} envelope
-                data = raw.get("data", raw)
-                if raw.get("error") or (isinstance(data, dict) and data.get("error")):
-                    # An error envelope is a failed request, not an empty timeline.
-                    raise ValueError(str(raw.get("error") or data["error"])[:100])
-
-                articles = self._parse_tweets_page(
-                    data.get("tweets", []), handle, topics, cutoff
-                )
-
-                # Pagination: fetch one more page if available and all tweets still in window
+                data = self._fetch_page(handle)
+                articles = self._parse_tweets_page(data.get("tweets", []), handle, topics, cutoff)
                 has_next = self._page_has_more_in_window(data, cutoff)
                 next_cursor = data.get("next_cursor")
-                if has_next and next_cursor and articles:
-                    oldest = min(datetime.fromisoformat(a["date"]) for a in articles)
-                    if oldest >= cutoff:
-                        for page_attempt in range(RETRY_COUNT + 1):
-                            try:
-                                self._limiter.wait()
-                                page2_params = urlencode({"userName": handle, "includeReplies": "false", "cursor": next_cursor})
-                                req2 = Request(f"{TWITTERAPIIO_BASE}/twitter/user/last_tweets?{page2_params}", headers=headers)
-                                with urlopen(req2, timeout=TIMEOUT) as resp2:
-                                    raw2 = json.loads(resp2.read().decode())
-                                data2 = raw2.get("data", raw2)
-                                if raw2.get("error") or data2.get("error"):
-                                    raise ValueError(str(raw2.get("error") or data2["error"]))
-                                articles.extend(self._parse_tweets_page(data2.get("tweets", []), handle, topics, cutoff))
-                                has_next = self._page_has_more_in_window(data2, cutoff)
-                                break
-                            except Exception as e:
-                                if page_attempt < RETRY_COUNT:
-                                    time.sleep(RETRY_DELAY * (2 ** page_attempt))
-                                    continue
-                                result = self._make_result(source, articles, attempt)
-                                result.update(status="partial", truncated=True, error=str(e)[:200],
-                                              errors=[{"page": 2, "attempts": page_attempt + 1, "error": str(e)[:200]}])
-                                return result
-
-                # Truncation warning
-                if has_next and articles:
-                    oldest = min(datetime.fromisoformat(a["date"]) for a in articles)
-                    if oldest >= cutoff:
-                        logging.warning(f"@{handle}: results may be truncated ({len(articles)} tweets, more available)")
+                if has_next and next_cursor and (articles or self.continue_when_filtered):
+                    for page_attempt in range(RETRY_COUNT + 1):
+                        try:
+                            data2 = self._fetch_page(handle, next_cursor)
+                            has_next = self._page_has_more_in_window(data2, cutoff)
+                            articles.extend(self._parse_tweets_page(data2.get("tweets", []), handle, topics, cutoff))
+                            break
+                        except Exception as e:
+                            if page_attempt < RETRY_COUNT:
+                                time.sleep(RETRY_DELAY * (2 ** page_attempt))
+                                continue
+                            result = self._make_result(source, articles, attempt)
+                            result.update(status="partial", truncated=True, error=str(e)[:200],
+                                          errors=[{"page": 2, "attempts": page_attempt + 1, "error": str(e)[:200]}])
+                            return result
 
                 result = self._make_result(source, articles, attempt)
-                result.update(truncated=bool(has_next), errors=[])
+                result.update(truncated=has_next, errors=[])
                 if has_next:
+                    logging.warning(f"@{handle}: incomplete timeline ({len(articles)} tweets)")
                     result["status"] = "partial"
                 return result
 
@@ -505,7 +490,7 @@ class TwitterApiIoBackend(TwitterBackend):
         results: List[Dict[str, Any]] = []
         total = len(sources)
         done = 0
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             futures = {pool.submit(self._fetch_user_tweets, source, cutoff): source
                        for source in sources}
             for future in as_completed(futures):
@@ -519,6 +504,44 @@ class TwitterApiIoBackend(TwitterBackend):
                     logging.warning(f"[{done}/{total}] ❌ @{result['handle']}: {result.get('error', result['status'])}")
 
         return results
+
+
+class XFeedApiBackend(TwitterApiIoBackend):
+    """Read XFeedAPI public timelines using the trial-tier request rate."""
+
+    timeline_url = "https://api.xfeedapi.com/twitter/user/last_tweets"
+    qps = 0.5
+    max_workers = 2
+    continue_when_filtered = True
+
+    @staticmethod
+    def _parse_date(date_str: str) -> Optional[datetime]:
+        if not isinstance(date_str, str):
+            return None
+        parsed = OfficialBackend._parse_date(date_str)
+        if parsed is None:
+            return TwitterApiIoBackend._parse_date(date_str)
+        return parsed if parsed.tzinfo else None
+
+    @staticmethod
+    def _unpack_page(raw: dict) -> dict:
+        if raw.get("status") != "success" or raw.get("error"):
+            raise ValueError("XFeedAPI timeline request failed")
+        # Tweets are nested, but the paging state belongs to the outer envelope.
+        tweets = raw["data"]["tweets"]
+        state = raw["pagination_status"]
+        if not isinstance(tweets, list) or state not in ("more", "exhausted", "stalled"):
+            raise ValueError("Invalid XFeedAPI timeline response")
+        # A stall leaves the time window incomplete even though there is no cursor.
+        # An empty page can still have a valid continuation after reply filtering.
+        cursor = raw["next_cursor"] if state == "more" and raw.get("has_more") is True else None
+        if cursor and not isinstance(cursor, str):
+            raise ValueError("Invalid XFeedAPI timeline cursor")
+        return {
+            "tweets": tweets,
+            "has_next_page": state != "exhausted",
+            "next_cursor": cursor,
+        }
 
 
 class GetXApiBackend(TwitterBackend):
@@ -725,6 +748,14 @@ def select_backend(backend_name: str, no_cache: bool = False) -> Optional[Twitte
         logging.info("Using GetXAPI backend")
         return GetXApiBackend(key)
 
+    if backend_name == "xfeedapi":
+        key = os.getenv("XFEEDAPI_API_KEY")
+        if not key:
+            logging.error("XFEEDAPI_API_KEY not set (required for xfeedapi backend)")
+            return None
+        logging.info("Using XFeedAPI backend")
+        return XFeedApiBackend(key)
+
     if backend_name == "twitterapiio":
         key = os.getenv("TWITTERAPI_IO_KEY")
         if not key:
@@ -800,7 +831,7 @@ def main():
     """Main Twitter fetching function."""
     parser = argparse.ArgumentParser(
         description="Fetch recent tweets from Twitter/X KOL accounts. "
-                   "Supports official X API v2, GetXAPI, and twitterapi.io backends.",
+                   "Supports official X API v2, GetXAPI, twitterapi.io, and XFeedAPI backends.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -858,7 +889,7 @@ Examples:
 
     parser.add_argument(
         "--backend",
-        choices=["official", "twitterapiio", "getxapi", "auto"],
+        choices=["official", "twitterapiio", "getxapi", "xfeedapi", "auto"],
         default=None,
         help="Twitter API backend (overrides TWITTER_API_BACKEND env var). "
              "auto = getxapi if GETX_API_KEY set, else twitterapiio if TWITTERAPI_IO_KEY set, else official if X_BEARER_TOKEN set"

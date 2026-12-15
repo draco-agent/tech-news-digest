@@ -130,7 +130,7 @@ All environment variables are optional. The pipeline runs with whatever sources 
 export GETX_API_KEY="..."        # GetXAPI
 export TWITTERAPI_IO_KEY="..."   # twitterapi.io
 export X_BEARER_TOKEN="..."      # Official X API v2
-export TWITTER_API_BACKEND="auto"  # auto|getxapi|twitterapiio|official
+export TWITTER_API_BACKEND="auto"  # auto|getxapi|twitterapiio|xfeedapi|official
 # Web Search
 export TAVILY_API_KEY="tvly-xxx"   # Tavily Search API
 export BRAVE_API_KEYS="k1,k2,k3"   # Brave Search API keys (comma-separated for rotation)
@@ -148,6 +148,8 @@ export REDDIT_USERNAME="..."       # Optional, used only in the User-Agent strin
 export BRAVE_PLAN="free"           # Override Brave rate limit: free|pro
 export TECH_NEWS_DIGEST_STATE_DIR="$HOME/.local/state/tech-news-digest"  # Cache & health history location
 ```
+
+To use [XFeedAPI public timelines](https://xfeedapi.com/docs/user-timeline), set `XFEEDAPI_API_KEY` and select `--twitter-backend xfeedapi` in `run-pipeline.py` or `--backend xfeedapi` in `fetch-twitter.py`. You can also set `TWITTER_API_BACKEND=xfeedapi`. This metered provider requires explicit selection. The collector requests up to two pages per handle at one request every two seconds. Start with a few handles. Two pages for each of 76 handles can exceed the 180-second step timeout. For that workload, try `--step-timeout 420` in `run-pipeline.py`.
 
 ## 📦 Dependencies
 
