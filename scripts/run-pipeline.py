@@ -143,7 +143,7 @@ def step_provenance(script, step_args, args):
             }
     env_names = ("TWITTER_API_BACKEND", "WEB_SEARCH_BACKEND", "BRAVE_PLAN")
     env: Dict[str, Any] = {key: os.getenv(key) for key in env_names}
-    for key in ("GETX_API_KEY", "TWITTERAPI_IO_KEY", "X_BEARER_TOKEN", "GITHUB_TOKEN", "BRAVE_API_KEY", "BRAVE_API_KEYS",
+    for key in ("GETX_API_KEY", "BLIPBIRD_API_KEY", "TWITTERAPI_IO_KEY", "X_BEARER_TOKEN", "GITHUB_TOKEN", "BRAVE_API_KEY", "BRAVE_API_KEYS",
                 "TAVILY_API_KEY", "REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET", "GH_APP_ID", "GH_APP_INSTALL_ID", "GH_APP_KEY_FILE"):
         env[key] = bool(os.getenv(key))
     payload = {"script": script, "args": step_args, "configs": configs,
@@ -180,7 +180,7 @@ def main() -> int:
     parser.add_argument("--archive-dir", type=Path, default=None, help="Archive dir for dedup penalty")
     parser.add_argument("--output", "-o", type=Path, default=Path("/tmp/td-merged.json"), help="Final merged output")
     parser.add_argument("--step-timeout", type=int, default=DEFAULT_TIMEOUT, help="Per-step timeout (seconds)")
-    parser.add_argument("--twitter-backend", choices=["official", "twitterapiio", "getxapi", "auto"], default=None, help="Twitter API backend to use")
+    parser.add_argument("--twitter-backend", choices=["official", "twitterapiio", "blipbird", "getxapi", "auto"], default=None, help="Twitter API backend to use")
     parser.add_argument("--verbose", "-v", action="store_true")
     parser.add_argument("--force", action="store_true", help="Force re-fetch ignoring caches")
     parser.add_argument("--enrich", action="store_true", help="Enable full-text enrichment for top articles")

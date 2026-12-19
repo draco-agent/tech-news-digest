@@ -128,9 +128,10 @@ All environment variables are optional. The pipeline runs with whatever sources 
 ```bash
 # Twitter/X Backend (auto priority: getxapi > twitterapiio > official)
 export GETX_API_KEY="..."        # GetXAPI
+# Optional: set TWITTER_API_BACKEND=blipbird and a new BLIPBIRD_API_KEY for compatible reads.
 export TWITTERAPI_IO_KEY="..."   # twitterapi.io
 export X_BEARER_TOKEN="..."      # Official X API v2
-export TWITTER_API_BACKEND="auto"  # auto|getxapi|twitterapiio|official
+export TWITTER_API_BACKEND="auto"  # auto|getxapi|twitterapiio|blipbird|official
 # Web Search
 export TAVILY_API_KEY="tvly-xxx"   # Tavily Search API
 export BRAVE_API_KEYS="k1,k2,k3"   # Brave Search API keys (comma-separated for rotation)
