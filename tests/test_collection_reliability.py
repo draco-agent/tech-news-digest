@@ -237,6 +237,44 @@ class CacheAndPagingTests(unittest.TestCase):
             with self.subTest(headers=headers, body=body):
                 self.assertEqual(gh._is_rate_limited(error), limited)
 
+    def test_blipbird_is_explicit_and_requires_its_own_key(self):
+        with patch.dict(tw.os.environ, {"TWITTERAPI_IO_KEY": "legacy"}, clear=True):
+            self.assertIsNone(tw.select_backend("blipbird"))
+            tw.os.environ["BLIPBIRD_API_KEY"] = "separate"
+            self.assertEqual(tw.select_backend("auto").api_key, "legacy")
+            self.assertEqual(tw.select_backend("blipbird").api_key, "separate")
+            del tw.os.environ["TWITTERAPI_IO_KEY"]
+            self.assertIsNone(tw.select_backend("auto"))
+
+    def test_blipbird_reads_outer_cursor_with_same_host_and_key(self):
+        now = datetime.now(timezone.utc)
+        requests = []
+
+        def network(req, **kwargs):
+            requests.append(req)
+            tweet = dict(id=str(len(requests)), text="News", createdAt=now.strftime("%a %b %d %H:%M:%S %z %Y"))
+            page = dict(data=dict(tweets=[tweet]), has_next_page=len(requests) == 1, next_cursor="a+b")
+            return io.BytesIO(json.dumps(page).encode())
+
+        with patch.dict(tw.os.environ, {"BLIPBIRD_API_KEY": "dedicated"}, clear=True):
+            backend = tw.select_backend("blipbird")
+        with patch.object(tw, "urlopen", side_effect=network), patch.object(backend._limiter, "wait"):
+            result = backend._fetch_user_tweets(SOURCE, now - timedelta(hours=48))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([a["tweet_id"] for a in result["articles"]], ["1", "2"])
+        self.assertIn("cursor=a%2Bb", requests[1].full_url)
+        for req in requests:
+            self.assertEqual(req.host, "api.blipbird.com")
+            self.assertEqual(req.get_header("X-api-key"), "dedicated")
+
+    def test_timeline_soft_error_is_not_an_empty_success(self):
+        backend = tw.TwitterApiIoBackend("sample")
+        page = b'{"status":"error","msg":"user not found","data":{"tweets":[]}}'
+        with patch.object(tw, "urlopen", return_value=io.BytesIO(page)), patch.object(tw, "RETRY_COUNT", 0):
+            result = backend._fetch_user_tweets(SOURCE, datetime.now(timezone.utc))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("user not found", result["error"])
+
     def test_twitter_raw_page_crossing_cutoff_finishes_window(self):
         now = datetime.now(timezone.utc)
         for crossing_page in (1, 2):

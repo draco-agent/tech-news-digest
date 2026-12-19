@@ -1,11 +1,13 @@
 ---
 name: tech-news-digest
 description: Use when generating or maintaining technology news digests.
-version: "3.17.1"
+version: "3.18.0"
 homepage: https://github.com/draco-agent/tech-news-digest
 source: https://github.com/draco-agent/tech-news-digest
 metadata:
   openclaw:
+    optional:
+      env: ["BLIPBIRD_API_KEY"]
     requires:
       bins: ["python3"]
 ---

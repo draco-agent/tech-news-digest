@@ -10,9 +10,10 @@ Usage:
     python3 fetch-twitter.py --backend twitterapiio  # force twitterapi.io backend
 
 Environment:
-    TWITTER_API_BACKEND - Backend selection: "auto" (default), "getxapi", "twitterapiio", or "official"
+    TWITTER_API_BACKEND - Backend selection: "auto" (default), "getxapi", "twitterapiio", "blipbird", or "official"
                         Auto priority: getxapi ($0.001/call) > twitterapi.io (~$5/mo) > official X API
     GETX_API_KEY        - GetXAPI API key (preferred backend, $0.001 per call)
+    BLIPBIRD_API_KEY    - Only used with --backend blipbird or TWITTER_API_BACKEND=blipbird
     TWITTERAPI_IO_KEY   - twitterapi.io API key (alternative backend, ~$5/month)
     X_BEARER_TOKEN      - Twitter/X official API v2 bearer token (fallback)
 """
@@ -352,7 +353,19 @@ class OfficialBackend(TwitterBackend):
 
 
 class TwitterApiIoBackend(TwitterBackend):
-    """twitterapi.io backend."""
+    """Timeline backend shared by providers with compatible response formats."""
+
+    base_url = TWITTERAPIIO_BASE
+
+    @staticmethod
+    def _timeline_page(raw: dict) -> dict:
+        data = raw.get("data", raw)
+        if raw.get("error") or raw.get("status") == "error":
+            raise ValueError(str(raw.get("error") or raw.get("msg") or raw.get("message") or "timeline error")[:100])
+        if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("tweets"), list):
+            raise ValueError("Invalid timeline response")
+        return {**data, **{k: raw[k] for k in ("has_next_page", "next_cursor") if k in raw}}
+
 
     def __init__(self, api_key: str):
         self.api_key = api_key
@@ -419,7 +432,7 @@ class TwitterApiIoBackend(TwitterBackend):
                     "userName": handle,
                     "includeReplies": "false",
                 })
-                url = f"{TWITTERAPIIO_BASE}/twitter/user/last_tweets?{params}"
+                url = f"{self.base_url}/twitter/user/last_tweets?{params}"
                 headers = {
                     "X-API-Key": self.api_key,
                     "User-Agent": "TechDigest/2.0",
@@ -431,12 +444,7 @@ class TwitterApiIoBackend(TwitterBackend):
                 with urlopen(req, timeout=TIMEOUT) as resp:
                     raw = json.loads(resp.read().decode())
 
-                # API wraps response in {"data": {...}} envelope
-                data = raw.get("data", raw)
-                if raw.get("error") or (isinstance(data, dict) and data.get("error")):
-                    # An error envelope is a failed request, not an empty timeline.
-                    raise ValueError(str(raw.get("error") or data["error"])[:100])
-
+                data = self._timeline_page(raw)
                 articles = self._parse_tweets_page(
                     data.get("tweets", []), handle, topics, cutoff
                 )
@@ -451,12 +459,10 @@ class TwitterApiIoBackend(TwitterBackend):
                             try:
                                 self._limiter.wait()
                                 page2_params = urlencode({"userName": handle, "includeReplies": "false", "cursor": next_cursor})
-                                req2 = Request(f"{TWITTERAPIIO_BASE}/twitter/user/last_tweets?{page2_params}", headers=headers)
+                                req2 = Request(f"{self.base_url}/twitter/user/last_tweets?{page2_params}", headers=headers)
                                 with urlopen(req2, timeout=TIMEOUT) as resp2:
                                     raw2 = json.loads(resp2.read().decode())
-                                data2 = raw2.get("data", raw2)
-                                if raw2.get("error") or data2.get("error"):
-                                    raise ValueError(str(raw2.get("error") or data2["error"]))
+                                data2 = self._timeline_page(raw2)
                                 articles.extend(self._parse_tweets_page(data2.get("tweets", []), handle, topics, cutoff))
                                 has_next = self._page_has_more_in_window(data2, cutoff)
                                 break
@@ -519,6 +525,12 @@ class TwitterApiIoBackend(TwitterBackend):
                     logging.warning(f"[{done}/{total}] ❌ @{result['handle']}: {result.get('error', result['status'])}")
 
         return results
+
+
+class BlipbirdBackend(TwitterApiIoBackend):
+    """Explicit opt-in only. Do not redirect legacy keys or change auto selection."""
+
+    base_url = "https://api.blipbird.com"
 
 
 class GetXApiBackend(TwitterBackend):
@@ -725,6 +737,13 @@ def select_backend(backend_name: str, no_cache: bool = False) -> Optional[Twitte
         logging.info("Using GetXAPI backend")
         return GetXApiBackend(key)
 
+    if backend_name == "blipbird":
+        key = os.getenv("BLIPBIRD_API_KEY")
+        if not key:
+            logging.error("BLIPBIRD_API_KEY not set (required for blipbird backend)")
+            return None
+        return BlipbirdBackend(key)
+
     if backend_name == "twitterapiio":
         key = os.getenv("TWITTERAPI_IO_KEY")
         if not key:
@@ -800,7 +819,7 @@ def main():
     """Main Twitter fetching function."""
     parser = argparse.ArgumentParser(
         description="Fetch recent tweets from Twitter/X KOL accounts. "
-                   "Supports official X API v2, GetXAPI, and twitterapi.io backends.",
+                   "Supports official X API v2, GetXAPI, Blipbird, and twitterapi.io backends.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -858,7 +877,7 @@ Examples:
 
     parser.add_argument(
         "--backend",
-        choices=["official", "twitterapiio", "getxapi", "auto"],
+        choices=["official", "twitterapiio", "blipbird", "getxapi", "auto"],
         default=None,
         help="Twitter API backend (overrides TWITTER_API_BACKEND env var). "
              "auto = getxapi if GETX_API_KEY set, else twitterapiio if TWITTERAPI_IO_KEY set, else official if X_BEARER_TOKEN set"

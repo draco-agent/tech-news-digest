@@ -1,5 +1,9 @@
 # Changelog
 
+## v3.18.0
+
+- Allow explicit Blipbird timeline reads with a separate key. Keep pagination metadata outside the data envelope and report provider failures.
+
 ## Unreleased
 
 ### Reliability and safety
